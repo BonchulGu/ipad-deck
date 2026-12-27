@@ -54,8 +54,8 @@ async function call(path, data, retry = true, signal) {
 
 /* ---- 화면 ---- */
 let S = { v: -1, sessions: [], requests: [], pages: [], stats: {} };
-let icons = {}, page = Number(store.get('deck-page')) || 0, got = Date.now(), drawnPages = '', askId = null, askTimer = 0, toastTimer = 0, memo = store.get('deck-mode') === 'memo', askOpen = false, build = '';
-const STATE = { ask: '답변 필요', working: '작업 중', done: '끝남, 확인 전', error: '오류로 멈춤', idle: '쉬는 중', closed: '닫힘', link: '상태 모름' };
+let icons = {}, page = Number(store.get('deck-page')) || 0, got = Date.now(), drawnPages = '', askId = null, askTimer = 0, toastTimer = 0, memo = store.get('deck-mode') === 'memo', calTemp = false, askOpen = false, build = '';
+const STATE = { ask: '답변 필요', working: '작업 중', done: '확인 안 함', error: '오류로 멈춤', idle: '쉬는 중', closed: '닫힘', link: '상태 모름' };
 
 function toast(msg, stay) {
   const t = $('toast'); clearTimeout(toastTimer); t.textContent = msg; t.className = 'on' + (stay ? ' stay' : '');
@@ -87,7 +87,7 @@ function drawSide() {
     li.append(el('i'), el('b', '', (s.host ? s.host + ' ' : '') + (s.name || '이름 없음')), line); li.dataset.id = s.id;
     ul.append(li);
   }
-  document.querySelectorAll('#grid .ses').forEach(k => { const s = slots[k.dataset.slot]; if (s) k.querySelector('small').textContent = s.state === 'link' ? s.host || '링크로 열기' : (s.host ? s.host + ', ' : '') + ago(s.since + past) + (s.state === 'working' || s.state === 'ask' ? '째' : ' 전'); });
+  document.querySelectorAll('#grid .ses').forEach(k => { const s = slots[k.dataset.slot]; if (s) k.querySelector('em span').textContent = s.since == null ? '' : ago(s.since + past) + (s.state === 'ask' || s.state === 'working' ? '째' : ' 전'); });
   const us = $('usage'), u = S.usage || {}, now = got / 1000 + past + (S.now - got / 1000); us.textContent = '';
   const rows = (u.rows || []).filter(w => !w.reset || w.reset > now); us.hidden = !rows.length; us.classList.toggle('many', rows.length > 4);
   if (rows.length) { const t = el('h2', '', 'Claude 사용량'); t.append(el('small', '', u.at && now - u.at > 900 ? ago(now - u.at) + ' 전 값' : '초기화')); us.append(t); }
@@ -110,16 +110,16 @@ function icon(name) {
 }
 
 function drawKeys(force) {
-  const now = JSON.stringify([S.pages, page, memo, (S.slots || []).map(s => s && [s.id, s.name, s.state, s.sel]), S.answer]);
+  const now = JSON.stringify([S.pages, page, memo, calTemp, (S.slots || []).map(s => s && [s.id, s.name, s.state, s.sel, s.pc]), S.answer]);
   if (!force && now === drawnPages) return;
-  drawnPages = now; if (page >= S.pages.length) page = 0;
+  drawnPages = now; if (S.pages.length && page >= S.pages.length) page = 0;
   const g = $('grid'), t = $('tabs'), p = S.pages[page] || { buttons: [] }; g.textContent = ''; t.textContent = '';
   const n = p.sessions || 0, z = p.first || 0;
   for (let i = z; i < z + n; i++) {
     const s = (S.slots || [])[i]; if (!s) { g.append(el('div', 'gap')); continue; }
     const k = el('button', 'key ses ' + s.state + (s.sel ? ' sel' : '')), b = el('b');
     (s.name || '이름 없음').split(/(?<=[-_/. ])/).forEach((w, j) => { if (j) b.append(el('wbr')); b.append(w); });
-    k.append(el('em', '', STATE[s.state]), b, el('small')); k.dataset.slot = i; wire(k, () => jump(k, s.id)); g.append(k);
+    const em = el('em', '', STATE[s.state]); em.append(el('span')); k.append(em, b, el('small', (s.pc || '').length > 13 ? 'long' : '', s.pc || (s.state === 'link' ? '링크로 열기' : ''))); k.dataset.slot = i; wire(k, () => jump(k, s.id)); g.append(k);
   }
   for (let i = 0; i < 20 - n; i++) {
     const b = p.buttons[i];
@@ -133,9 +133,10 @@ function drawKeys(force) {
     if (b.missing) k.append(el('small', '', b.missing + ' 없음'));
     wire(k, () => tap(k, i, b)); g.append(k);
   }
-  S.pages.forEach((q, i) => { const b = el('button', '', q.name); if (i === page && !memo) b.setAttribute('aria-current', 'page'); b.onclick = () => { page = i; store.set('deck-page', i); setMemo(false); }; t.append(b); });
-  const m = el('button', 'memo'); m.append(icon('pencil'), el('span', '', '메모')); if (memo) m.setAttribute('aria-current', 'page'); m.onclick = () => setMemo(true); t.append(m);
+  S.pages.forEach((q, i) => { const b = el('button', '', q.name); if (i === page && !memo && !calTemp) b.setAttribute('aria-current', 'page'); b.onclick = () => goPage(i); t.append(b); });
+  const m = el('button', 'memo'); m.append(icon('pencil'), el('span', '', '메모')); if (memo) m.setAttribute('aria-current', 'page'); m.onclick = () => setMemo(true); t.append(m); showCal();
 }
+function goPage(i) { page = i; calTemp = false; store.set('deck-page', i); setMemo(false); }
 
 function wire(k, fn) {
   k.addEventListener('pointerdown', () => k.classList.add('down'));
@@ -156,7 +157,7 @@ async function jump(k, id) {
 async function tap(k, i, b) {
   if (b.missing) return toast('PC에 ' + b.missing + '부터 설치해줘');
   if (b.view) return openView(b);
-  if (b.show) return openCal(i, b);
+  if (b.show) { const c = S.pages.findIndex(p => p.calendar); if (c >= 0) goPage(c); else { calTemp = true; askOpen = false; drawKeys(true); drawAsk(); } return; }
   const label = k.querySelector('span') || k.querySelector('strong');
   if (b.confirm && !k.classList.contains('arm')) {
     k.classList.add('arm'); label.textContent = '한 번 더 눌러';
@@ -174,7 +175,7 @@ function drawAsk() {
   const r = S.requests[0], box = $('ask');
   for (const a of ['view-alert', 'memo-alert', 'cal-alert']) { $(a).hidden = !r; if (r) $(a).textContent = 'Claude 허용 요청 ' + S.requests.length + '개'; }
   if (!r) askOpen = false;
-  const show = !!r && (!memo || askOpen);
+  const show = !!r && (!(memo || calOn()) || askOpen);
   box.hidden = !show; $('main').hidden = show;
   if (!show) { askId = null; return; }
   if (r.id !== askId) {
@@ -205,35 +206,116 @@ function closeView() { $('view').hidden = true; $('frame').src = 'about:blank'; 
 $('view-back').onclick = closeView; $('view-alert').onclick = closeView; $('memo-alert').onclick = () => { askOpen = true; drawAsk(); }; $('view-reload').onclick = () => { $('frame').src = viewUrl; };
 
 /* ---- 연구실 캘린더. 보기만 함: 서버에 일정을 고치는 기능이 없음 ---- */
-let cal = null, calTimer = 0, calBtn = null;
-function openCal(i, b) { calBtn = { page, button: i, label: b.label }; $('cal').hidden = false; drawCal(); loadCal(); clearInterval(calTimer); calTimer = setInterval(loadCal, 60000); }
-function closeCal() { $('cal').hidden = true; clearInterval(calTimer); }
-async function loadCal(again) {
-  try { cal = await call('/api/calendar', again === true ? { again: true } : {}); cal.got = Date.now(); } catch (e) { if (!cal) cal = { ready: null, error: 'PC에 안 닿았어' }; else cal.error = 'PC에 안 닿았어'; }
-  drawCal(); if (!$('cal').hidden && (cal.ready == null || again === true)) setTimeout(loadCal, 3000);
+let cal = null, calKept = {}, calTimer = 0, calKind = store.get('cal-kind') === 'week' ? 'week' : 'month', calAt = '', calDrawn = '', calOne = '', calSwiped = 0, calAsk = 0;
+const WD = '일월화수목금토', DAY = s => new Date(s + 'T00:00:00'), YMD = d => d.getFullYear() + '-' + String(d.getMonth() + 1).padStart(2, '0') + '-' + String(d.getDate()).padStart(2, '0');
+const plus = (s, n) => { const d = DAY(s); d.setDate(d.getDate() + n); return YMD(d); }, MD = d => (d.getMonth() + 1) + '월 ' + d.getDate() + '일';
+const calToday = () => (cal && cal.today) || YMD(new Date());
+function calOn() { return !memo && (calTemp || !!(S.pages[page] || {}).calendar); }
+// 화면에 나올 첫 날과 날 수. 한 주는 일요일부터
+function calSpan(at) {
+  if (calKind === 'week') return [plus(at, -DAY(at).getDay()), 7];
+  const a = DAY(at); a.setDate(1); const n = new Date(a.getFullYear(), a.getMonth() + 1, 0).getDate(), w = a.getDay();
+  return [plus(YMD(a), -w), Math.ceil((w + n) / 7) * 7];
 }
+function calStep(at, n) { if (calKind === 'week') return plus(at, 7 * n); const d = DAY(at); d.setDate(1); d.setMonth(d.getMonth() + n); return YMD(d); }
+function showCal() {
+  const on = calOn(); if ($('cal').hidden === !on) return;
+  $('cal').hidden = !on; $('grid').hidden = on; document.body.classList.toggle('wide', memo || on); clearInterval(calTimer);
+  if (!on) { calAt = ''; closeOne(); return; }
+  drawCal(); loadCal(); calTimer = setInterval(loadCal, 60000);
+}
+async function loadCal(again) {
+  const me = ++calAsk, at = calAt || calToday(), get = async (x, more) => {
+    const [from, days] = calSpan(x), r = await call('/api/calendar', Object.assign({ from, days }, more));
+    if (!cal || r.at !== cal.at) calKept = {};   // 새로 읽었으면 갖고 있던 달은 버림
+    cal = r; if (r.days) calKept[from + ':' + days] = r.days;
+  };
+  try { await get(at, again === true ? { again: true } : {}); } catch (e) { cal = Object.assign({ ready: null }, cal, { error: 'PC에 안 닿았어' }); }
+  drawCal(); if ($('cal').hidden || me !== calAsk) return;
+  if (cal.ready == null || again === true) { setTimeout(loadCal, 3000); return; }
+  // 옆 달과 옆 주를 미리 받아 둠. 넘길 때 안 기다리게
+  for (const n of [1, -1]) { const x = calStep(at, n), k = calSpan(x).join(':'); if (me === calAsk && !calKept[k] && !cal.error) try { await get(x); } catch (e) { return; } }
+}
+function calGo(n) { calAt = n ? calStep(calAt || calToday(), n) : ''; closeOne(); drawCal(); const g = $('cal-days'); g.classList.remove('from-left', 'from-right'); void g.offsetWidth; if (n) g.classList.add(n > 0 ? 'from-right' : 'from-left'); loadCal(); }
+function setCalKind(k) { const t = calToday(), [a, n] = calSpan(calAt || t), inside = t >= a && t < plus(a, n); calKind = k; store.set('cal-kind', k); if (inside) calAt = ''; drawCal(); loadCal(); }
+
+function calItem(x, date) {
+  const now = Date.now() / 1000, today = date === calToday(), over = today && x.till && x.till < now, on = today && !x.allday && x.at && x.at <= now && x.till > now;
+  const li = el('li', (x.allday ? 'all' : '') + (over ? ' over' : '') + (on ? ' on' : '')), end = x.to > date ? DAY(x.to) : null;
+  li.append(el('em', '', x.allday ? (end ? '종일, ' + (end.getMonth() + 1) + '/' + end.getDate() + '까지' : '하루 종일') : x.start && x.end ? x.start + (x.start === x.end ? '' : ' ~ ' + x.end) : x.start ? x.start + '부터' : x.end + '까지'), el('b', '', x.title));
+  if (x.place) li.append(el('small', '', x.place)); return li;
+}
+function calList(items, date) { const ul = el('ul'); items.forEach(x => ul.append(calItem(x, date))); if (!items.length) ul.append(el('li', 'none', '일정 없음')); return ul; }
+const dayClass = (date, more) => { const w = DAY(date).getDay(); return (w === 0 ? ' sun' : w === 6 ? ' sat' : '') + (date === calToday() ? ' today' : '') + (more || ''); };
+
 function drawCal() {
-  const g = $('cal-days'), now = Date.now() / 1000; g.textContent = '';
+  if ($('cal').hidden) return;
+  const g = $('cal-days'), now = Date.now() / 1000, t = calToday(), at = calAt || t, [from, n] = calSpan(at), days = calKept[from + ':' + n], a = DAY(from), z = DAY(plus(from, n - 1)), d = DAY(at), year = x => x.getFullYear() !== DAY(t).getFullYear() ? x.getFullYear() + '년 ' : '';
+  $('cal-title').textContent = calKind === 'month' ? d.getFullYear() + '년 ' + (d.getMonth() + 1) + '월' : year(a) + MD(a) + ' ~ ' + (year(z) && year(a) !== year(z) ? year(z) : '') + MD(z);
+  $('kind-month').setAttribute('aria-pressed', String(calKind === 'month')); $('kind-week').setAttribute('aria-pressed', String(calKind === 'week')); $('cal-now').disabled = t >= from && t < plus(from, n) && (calKind === 'week' || d.getMonth() === DAY(t).getMonth());
   $('cal-note').textContent = !cal ? '' : cal.error ? cal.error + (cal.at ? ', ' + ago(now - cal.at) + ' 전 내용이야' : '') : cal.at ? ago(Math.max(0, now - cal.at)) + ' 전에 읽음' + (cal.odd ? ', 못 읽은 반복 일정 ' + cal.odd + '개' : '') : '';
   $('cal-note').className = cal && cal.error ? 'bad' : '';
-  if (!cal || !(cal.days || []).length) {
-    g.append(el('p', 'cal-empty', !cal || cal.ready == null ? '읽는 중이야.' : cal.ready ? '아직 못 읽었어. 조금 뒤에 다시 해볼게.' : 'PC에 캘린더 주소를 한 번 넣어줘. PC 터미널에서 python3 ~/ipad-deck/deck.py calendar 를 실행하면 돼.')); return;
+  const same = JSON.stringify([calKind, from, n, t, days, cal && [cal.ready, !!cal.error, !!cal.at], Math.floor(now / 60)]); if (same === calDrawn && g.firstChild) return;
+  calDrawn = same; g.textContent = ''; g.className = calKind + (days && n / 7 > 5 ? ' six' : '');
+  if (!days) {
+    g.className = 'empty'; g.append(el('p', 'cal-empty', cal && cal.ready === false ? 'PC에 캘린더 주소를 한 번 넣어줘. PC 터미널에서 python3 ~/ipad-deck/deck.py calendar 를 실행하면 돼.' : cal && cal.error ? '아직 못 읽었어. 조금 뒤에 다시 해볼게.' : '읽는 중이야.')); return;
   }
-  cal.days.forEach((d, i) => {
-    const t = new Date(d.date + 'T00:00:00'), wd = t.getDay(), box = el('section', 'day' + (i ? '' : ' today') + (wd === 0 ? ' sun' : wd === 6 ? ' sat' : '')), h = el('h3'), ul = el('ul');
-    h.append(el('b', '', i === 0 ? '오늘' : i === 1 ? '내일' : '일월화수목금토'[wd] + '요일'), el('span', '', (t.getMonth() + 1) + '월 ' + t.getDate() + '일' + (i < 2 ? ' ' + '일월화수목금토'[wd] : '')));
-    for (const x of d.items) {
-      const over = !i && x.till && x.till < now, on = !i && !x.allday && x.at && x.at <= now && x.till > now, li = el('li', (x.allday ? 'all' : '') + (over ? ' over' : '') + (on ? ' on' : ''));
-      const end = x.to > d.date ? new Date(x.to + 'T00:00:00') : null;
-      li.append(el('em', '', x.allday ? (end ? '하루 종일, ' + (end.getMonth() + 1) + '/' + end.getDate() + '까지' : '하루 종일') : x.start && x.end ? x.start + (x.start === x.end ? '' : ' ~ ' + x.end) : x.start ? x.start + '부터' : x.end + '까지'), el('b', '', x.title));
-      if (x.place) li.append(el('small', '', x.place)); ul.append(li);
-    }
-    if (!d.items.length) ul.append(el('li', 'none', '일정 없음'));
-    box.append(h, ul); g.append(box);
-  });
+  if (calKind === 'week') days.forEach(x => {
+    const w = DAY(x.date), box = el('section', 'day' + dayClass(x.date)), h = el('h3'); h.append(el('b', '', WD[w.getDay()]), el('span', '', (w.getMonth() + 1) + '/' + w.getDate()), el('i', '', x.date === t ? '오늘' : ''));
+    box.append(h, calList(x.items, x.date)); box.onclick = () => openOne(x.date); g.append(box);
+  }); else drawMonth(g, days, d.getMonth());
+  if (calOne) openOne(calOne);
 }
-$('cal-back').onclick = closeCal; $('cal-alert').onclick = closeCal; $('cal-reload').onclick = () => { toast('다시 읽는 중'); loadCal(true); };
-$('cal-pc').onclick = async () => { let r; try { r = await call('/api/press', calBtn); } catch (e) { r = { ok: false, msg: 'PC에 안 닿았어' }; } toast(r.ok ? 'PC에서 열었어' : r.msg); };
+function drawMonth(g, days, month) {
+  const head = el('div', 'wd'); for (let i = 0; i < 7; i++) head.append(el('span', i === 0 ? 'sun' : i === 6 ? 'sat' : '', WD[i])); g.append(head);
+  const weeks = days.length / 7, L = weeks > 5 ? 3 : weeks > 4 ? 4 : 5;   // 한 칸에 보이는 줄 수
+  for (let w = 0; w < weeks; w++) {
+    const row = days.slice(w * 7, w * 7 + 7), box = el('div', 'wk'), bars = new Map(), hidden = Array(7).fill(0), full = new Set(), lanes = [];
+    row.forEach((d, i) => d.items.forEach(x => { const o = bars.get(x.id); if (o) o.n = i - o.i + 1; else bars.set(x.id, { x, i, n: 1 }); }));
+    // 여러 날짜리부터, 그다음 이른 것부터 빈 줄에 놓음
+    const list = [...bars.values()].sort((p, q) => p.i - q.i || q.n - p.n || q.x.allday - p.x.allday || (p.x.start < q.x.start ? -1 : p.x.start > q.x.start ? 1 : 0));
+    for (const b of list) { b.lane = 0; while ((lanes[b.lane] || []).some(q => b.i < q.i + q.n && q.i < b.i + b.n)) b.lane++; (lanes[b.lane] = lanes[b.lane] || []).push(b); }
+    const each = (b, f) => { for (let i = b.i; i < b.i + b.n; i++) f(i); };
+    list.filter(b => b.lane >= L).forEach(b => each(b, i => full.add(i)));
+    // 넘치는 날은 마지막 줄을 "+몇 개"에 내줌. 그 줄에 걸친 긴 일정도 같이 숨기고 셈
+    for (let more = true; more;) { more = false; for (const b of list) if (!b.off && (b.lane >= L || (b.lane === L - 1 && [...Array(b.n).keys()].some(k => full.has(b.i + k))))) { b.off = more = true; each(b, i => { hidden[i]++; full.add(i); }); } }
+    row.forEach((d, i) => {
+      const c = el('button', 'cell' + dayClass(d.date, DAY(d.date).getMonth() !== month ? ' out' : '')); c.style.gridColumn = i + 1; c.append(el('b', '', String(DAY(d.date).getDate())));
+      c.setAttribute('aria-label', MD(DAY(d.date)) + ', 일정 ' + d.items.length + '개'); c.onclick = () => openOne(d.date); box.append(c);
+    });
+    for (const b of list) if (!b.off) {
+      const x = b.x, wide = x.allday || x.from !== x.to, e = el('span', 'ev' + (wide ? ' all' : '') + (x.from < row[b.i].date ? ' cut-l' : '') + (x.to > row[b.i + b.n - 1].date ? ' cut-r' : '') + (row[b.i + b.n - 1].date < calToday() || (x.till && x.till < Date.now() / 1000) ? ' over' : ''));
+      if (!x.allday && x.start) e.append(el('i', '', x.start)); e.append(x.title); e.style.gridColumn = (b.i + 1) + ' / span ' + b.n; e.style.gridRow = b.lane + 2; box.append(e);
+    }
+    hidden.forEach((n, i) => { if (n) { const e = el('span', 'ev more', '+' + n + '개'); e.style.gridColumn = i + 1; e.style.gridRow = L + 1; box.append(e); } });
+    g.append(box);
+  }
+}
+function openOne(date) {
+  if (Date.now() - calSwiped < 400) return;
+  const d = Object.values(calKept).reduce((r, a) => r || a.find(x => x.date === date), null); if (!d) return closeOne();
+  const t = DAY(date), box = $('cal-one').firstElementChild, h = el('h3'), x = el('button', '', '닫기'), old = calOne === date && box.querySelector('ul'), top = old ? old.scrollTop : 0; calOne = date; x.onclick = closeOne;
+  h.append(el('b', '', MD(t) + ' ' + WD[t.getDay()] + '요일'), el('span', '', (date === calToday() ? '오늘, ' : '') + '일정 ' + d.items.length + '개'), x); box.className = 'day' + dayClass(date);
+  const ul = calList(d.items, date); box.replaceChildren(h, ul); $('cal-one').hidden = false; ul.scrollTop = top;
+}
+function closeOne() { calOne = ''; $('cal-one').hidden = true; }
+$('cal-one').onclick = e => { if (e.target === $('cal-one')) closeOne(); };
+$('cal-prev').onclick = () => calGo(-1); $('cal-next').onclick = () => calGo(1); $('cal-now').onclick = () => calGo(0);
+$('kind-week').onclick = () => setCalKind('week'); $('kind-month').onclick = () => setCalKind('month');
+$('cal-alert').onclick = () => { askOpen = true; drawAsk(); }; $('cal-reload').onclick = () => { toast('다시 읽는 중'); loadCal(true); };
+$('cal-pc').onclick = async () => { let r; try { r = await call('/api/calendar', { open: true }); } catch (e) { r = {}; } toast(r.ok ? 'PC에서 열었어' : 'PC에 안 닿았어'); };
+// 옆으로 밀어서 넘기기. 손가락을 조금 따라오다가, 충분히 밀었을 때만 넘어감
+let calDrag = null;
+$('cal-days').addEventListener('touchstart', e => { const p = e.touches[0]; calDrag = e.touches.length === 1 ? { x: p.clientX, y: p.clientY, side: null } : null; }, { passive: true });
+$('cal-days').addEventListener('touchmove', e => {
+  if (!calDrag) return; const p = e.touches[0], dx = p.clientX - calDrag.x, dy = p.clientY - calDrag.y;
+  if (calDrag.side == null && Math.hypot(dx, dy) > 9) calDrag.side = Math.abs(dx) > 1.3 * Math.abs(dy);
+  if (calDrag.side) { if (e.cancelable) e.preventDefault(); calDrag.dx = dx; $('cal-days').style.transform = 'translateX(' + Math.round(dx * .45) + 'px)'; }
+}, { passive: false });
+for (const k of ['touchend', 'touchcancel']) $('cal-days').addEventListener(k, () => {
+  const d = calDrag; calDrag = null; $('cal-days').style.transform = ''; if (!d || !d.side) return;
+  calSwiped = Date.now(); if (k === 'touchend' && Math.abs(d.dx) > 70) calGo(d.dx < 0 ? 1 : -1);
+});
 
 /* ---- 메모: 글자는 아이패드의 손글씨 입력이 바꿔주고, 손글씨는 획을 그대로 그려서 PNG로 보냄 ---- */
 let inkOn = store.get('memo-kind') === 'ink', erasing = false, strokes = [], cur = null, penId = null, penSeen = store.get('pen') === '1', saving = false, tried = null, noteTimer = 0;
@@ -242,10 +324,10 @@ const box = $('memo-text'), ink = $('ink'), PAPER = '#fbfbf9', INK = '#14191c';
 box.value = store.get('memo-draft') || '';
 
 function note(msg, bad) { const n = $('memo-note'); clearTimeout(noteTimer); n.textContent = msg; n.className = bad ? 'bad' : ''; if (!bad) noteTimer = setTimeout(drawMemo, 4000); }
-function setMemo(on) { memo = on; askOpen = false; store.set('deck-mode', on ? 'memo' : 'deck'); if (!on) box.blur(); drawMemo(); drawKeys(true); drawAsk(); }
+function setMemo(on) { memo = on; if (on) calTemp = false; askOpen = false; store.set('deck-mode', on ? 'memo' : 'deck'); if (!on) box.blur(); drawMemo(); drawKeys(true); drawAsk(); }
 function setKind(on) { inkOn = on; erasing = false; store.set('memo-kind', on ? 'ink' : 'text'); if (on) box.blur(); drawMemo(); }
 function drawMemo() {
-  document.body.classList.toggle('memo', memo); $('memo').hidden = !memo;
+  document.body.classList.toggle('memo', memo); document.body.classList.toggle('wide', memo || calOn()); $('memo').hidden = !memo;
   box.hidden = inkOn; ink.hidden = !inkOn; $('ink-undo').hidden = $('ink-erase').hidden = !inkOn;   // 손글씨일 때 글자칸을 숨겨야 글자 변환이 획을 안 뺏음
   $('kind-text').setAttribute('aria-pressed', String(!inkOn)); $('kind-ink').setAttribute('aria-pressed', String(inkOn)); $('ink-erase').setAttribute('aria-pressed', String(erasing));
   const empty = inkOn ? !strokes.length : !box.value.trim();
@@ -349,5 +431,5 @@ for (const e of ['gesturestart', 'contextmenu', 'dblclick']) document.addEventLi
 document.addEventListener('touchmove', e => { if (!e.target.closest('#sessions, #ask-body, #memo-text, #cal ul')) e.preventDefault(); }, { passive: false });
 setInterval(() => { drawClock(); drawSide(); tickAsk(); }, 1000);
 drawClock(); drawMemo();
-fetch('/icons.json').then(r => r.json()).then(j => { icons = j; drawKeys(true); }).catch(() => {});
+fetch('/icons.json').then(r => r.json()).then(j => { icons = j; $('cal-prev').replaceChildren(icon('arrow-left')); $('cal-next').replaceChildren(icon('arrow-right')); drawKeys(true); }).catch(() => {});
 poll();

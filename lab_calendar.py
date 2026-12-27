@@ -39,6 +39,10 @@ def fetch(url, opener=None):
         with (opener or urllib.request.build_opener(SameHost)).open(url, timeout=25) as r:
             data = r.read(MAX_BYTES + 1)
     except urllib.error.HTTPError as e:
+        if e.code == 404 and '/public/' in url:
+            raise CalendarError('이건 공개 주소야. 연구실 캘린더는 공개가 아니라서 그 주소로는 안 열려 (404)') from None
+        if e.code == 404:
+            raise CalendarError('비공개 주소는 맞는데 구글에 그런 주소가 없대. 끝까지 복사됐는지 보고, 설정 화면을 새로 고친 뒤 다시 복사해줘 (404)') from None
         raise CalendarError('구글이 주소를 안 받았어 (%d)' % e.code) from None
     except (OSError, ValueError):
         raise CalendarError('구글에 연결이 안 돼') from None
@@ -239,16 +243,17 @@ def same(v):
 
 
 def agenda(text, today=None, days=7, tz=None):
-    """오늘부터 며칠. [{date, items: [{title, place, start, end, allday, more}]}], 못 읽은 반복 일정 수."""
+    """today부터 며칠. text는 받은 글자나 blocks(글자). [{date, items: [{id, title, place, start, end, allday, from, to}]}], 못 읽은 반복 일정 수.
+    여러 날에 걸친 일정은 날마다 하나씩 들어가고 id가 같음."""
     tz = tz or HERE
     today = today or dt.datetime.now(tz).date()
     last = today + dt.timedelta(days=days - 1)
-    evs, moved, odd = blocks(text), {}, 0
+    evs, moved, odd = blocks(text) if isinstance(text, str) else text, {}, 0
     for ev in evs:
         if ev.get('RECURRENCE-ID') and ev.get('UID'):
             moved.setdefault(ev['UID'][0][1], set()).add(same(when(*ev['RECURRENCE-ID'][0])[0]))
     out = {today + dt.timedelta(days=i): [] for i in range(days)}
-    for ev in evs:
+    for num, ev in enumerate(evs):
         try:
             if not ev.get('DTSTART') or ev.get('STATUS', [({}, '')])[0][1].strip() == 'CANCELLED':
                 continue
@@ -275,7 +280,7 @@ def agenda(text, today=None, days=7, tz=None):
                     a, b = s.date(), (e - dt.timedelta(seconds=1)).date() if e > s else s.date()
                 d = max(a, today)
                 while d <= min(b, last):
-                    out[d].append({
+                    out[d].append({'id': '%d.%s' % (num, a.isoformat()),
                         'title': words(ev.get('SUMMARY', [({}, '')])[0][1], 120) or '제목 없음',
                         'place': words(ev.get('LOCATION', [({}, '')])[0][1], 80), 'allday': allday or (a < d < b),
                         'start': '' if allday or a < d else s.strftime('%H:%M'), 'end': '' if allday or d < b else e.strftime('%H:%M'),

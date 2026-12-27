@@ -37,6 +37,17 @@
     <textarea id="memo-text" placeholder="펜슬로 여기에 쓰면 글자로 바뀌어" maxlength="20000" spellcheck="false" aria-label="메모"></textarea>
     <canvas id="ink" aria-label="손글씨 메모"></canvas>
   </div>
+  <div id="cal" hidden>
+    <header>
+      <button id="cal-prev" aria-label="이전"></button><button id="cal-next" aria-label="다음"></button><button id="cal-now">오늘</button>
+      <b id="cal-title"></b><span id="cal-note" role="status"></span>
+      <button id="cal-alert" hidden></button>
+      <button id="cal-reload">새로고침</button><button id="cal-pc">PC에서 열기</button>
+      <div id="cal-kind" role="group" aria-label="보기"><button id="kind-week">일주일</button><button id="kind-month">한 달</button></div>
+    </header>
+    <div id="cal-days"></div>
+    <div id="cal-one" hidden><section class="day" role="dialog" aria-label="하루 일정"></section></div>
+  </div>
   <nav id="tabs"></nav>
 </main>
 <section id="ask" hidden>
@@ -54,10 +65,6 @@
 <section id="view" hidden>
   <header><button id="view-back">버튼으로</button><b id="view-name"></b><button id="view-alert" hidden></button><button id="view-reload">새로고침</button></header>
   <iframe id="frame" sandbox="allow-scripts allow-same-origin allow-forms" referrerpolicy="no-referrer"></iframe>
-</section>
-<section id="cal" hidden>
-  <header><button id="cal-back">버튼으로</button><b>연구실 캘린더</b><span id="cal-note" role="status"></span><button id="cal-alert" hidden></button><button id="cal-pc">PC에서 열기</button><button id="cal-reload">새로고침</button></header>
-  <div id="cal-days"></div>
 </section>
 <section id="pair" hidden>
   <form id="pair-form">

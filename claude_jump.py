@@ -1,4 +1,5 @@
 """클로드 세션 목록을 읽고, 고른 세션을 데스크톱 앱(안 되면 브라우저나 터미널 창)으로 띄움."""
+import calendar
 import ctypes
 import datetime
 import glob
@@ -47,7 +48,8 @@ def text(argv, timeout=5):
 # ---------------------------------------------------------------- 세션 목록
 
 def claude_bin():
-    for p in (shutil.which('claude'), os.path.join(HOME, '.local/bin/claude')):
+    for p in [shutil.which('claude'), os.path.join(HOME, '.local/bin/claude'), os.path.join(HOME, '.claude/local/claude'), '/opt/homebrew/bin/claude',
+              '/usr/local/bin/claude'] + sorted(glob.glob(os.path.join(HOME, '.nvm/versions/node/*/bin/claude')), reverse=True):
         if p and os.access(p, os.X_OK):
             return p
     return None
@@ -377,7 +379,7 @@ def looking_at(sessions):
     w = next((x for x in windows() if x[0] == now), None) if now else None
     if not w:
         return None
-    if APP_CLASS.match(w[1]):   # 앱 창 제목은 늘 "Claude"라 어느 세션인지 모름
+    if APP_CLASS.match(w[1]):   # 앱은 app_showing이 봄
         return None
     title, hits = re.sub(r'^\W+\s*', '', w[3]).strip(), []
     for s in sessions:
@@ -402,6 +404,18 @@ def looking_at(sessions):
                     break
                 p, n = proc_stat(p)[0], n + 1
     return hits[0] if len(set(hits)) == 1 else None
+
+
+def app_showing(sessions):
+    """클로드 앱이 맨 앞이고 창 제목이 "세션 이름 — Claude"면 그 세션 번호. 같은 이름이 둘이면 None.
+    제목만 보는 거라 색을 바꾸는 데만 씀. 번호를 보낼 곳을 고르는 데는 안 씀."""
+    now = active_window()
+    w = next((x for x in windows() if x[0] == now and APP_CLASS.match(x[1])), None) if now else None
+    m = re.match(r'^(.+?)\s+[\u2014\u2013-]\s+Claude$', w[3].strip()) if w else None
+    if not m:
+        return None
+    hits = {s['id'] for s in sessions if m.group(1).strip() in {s.get('name'), s.get('raw')} | set(s.get('also') or ())}
+    return hits.pop() if len(hits) == 1 else None
 
 
 def app_focused(sid):
@@ -499,6 +513,45 @@ def log_size():
         return os.path.getsize(APP_LOG)
     except OSError:
         return None
+
+
+OPENED = re.compile(r'setFocusedSession.*?\b(?:session|cse)_([A-Za-z0-9]{4,80})')
+LOG_TIME = re.compile(r'(\d{4}-\d\d-\d\d)[ T](\d\d:\d\d:\d\d)(\S*)')
+
+
+def opened_in_app(mark):
+    """앱 기록에서 어느 세션을 언제 열었는지. ({리모트 번호: 시각}, 다음에 읽을 곳). 앱이 이렇게 안 적으면 빈 값.
+    기록은 몇 주면 지워지니까 부르는 쪽이 따로 저장해 둠. 처음에는 넘어간 옛 기록까지 다 봄."""
+    out, end = {}, mark
+    old = [p for p in glob.glob(APP_LOG[:-4] + '*' + APP_LOG[-4:]) if p != APP_LOG] if mark is None else []
+    for path in old + [APP_LOG]:
+        try:
+            size = os.path.getsize(path)
+            with open(path, 'rb') as f:
+                start = mark if mark is not None and mark <= size else 0
+                f.seek(start)
+                data = f.read(40000000)
+        except OSError:
+            continue
+        data = data[:data.rfind(b'\n') + 1]   # 쓰다 만 줄은 다음에
+        if path == APP_LOG:
+            end = start + len(data)
+        for ln in data.split(b'\n'):
+            if b'setFocusedSession' not in ln:
+                continue
+            ln = ln.decode('utf-8', 'replace')
+            m = OPENED.search(ln)
+            t = LOG_TIME.search(ln[:m.start()]) if m else None
+            if not t:
+                continue
+            try:
+                at = time.strptime(t.group(1) + ' ' + t.group(2), '%Y-%m-%d %H:%M:%S')
+                at = calendar.timegm(at) if re.match(r'^[.\d]*Z', t.group(3)) else time.mktime(at)
+            except (ValueError, OverflowError):
+                continue
+            if at < time.time() + 60:
+                out[m.group(1)] = max(at, out.get(m.group(1), 0))
+    return out, end
 
 
 def refused_since(mark):

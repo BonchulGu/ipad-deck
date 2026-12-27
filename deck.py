@@ -6,8 +6,10 @@
   python3 deck.py check      config.json 검사
   python3 deck.py sessions   클로드 세션 버튼이 어디로 열리는지 보기 (이름을 붙이면 열어 봄)
   python3 deck.py newmain    메인 페이지만 새 배치로 바꾸기 (나머지 설정은 그대로, 전 파일은 따로 남김)
-  python3 deck.py newcal     구글 캘린더 버튼 줄만 아이패드에서 보는 버튼으로 바꾸기
-  python3 deck.py machine DGX ssh이름   다른 컴퓨터의 세션도 보여주기 (되는지 해 보고 등록)
+  python3 deck.py newcal     아래 탭에 캘린더 쪽 넣기 (다른 설정은 그대로)
+  python3 deck.py machine DGX ssh이름      다른 컴퓨터의 세션도 보여주기 (되는지 해 보고 등록. 꺼져 있으면 끝에 '나중에')
+  python3 deck.py docker ROS 컨테이너 [사용자]   이 PC의 도커 안 세션도 보여주기
+  python3 deck.py machines   등록한 컴퓨터가 읽히는지 한 번에 보기
   python3 deck.py calendar   캘린더의 비공개 주소 넣기 (이 PC에만 저장, 화면에 안 보임)
   python3 deck.py usage      아이패드에 나올 Claude 사용량 보기
   python3 deck.py newkey     연결 키 새로 만들기 (전에 연결한 기기는 끊김)
@@ -21,6 +23,7 @@
 """
 import base64
 import binascii
+import datetime
 import getpass
 import hashlib
 import hmac
@@ -131,6 +134,9 @@ def load_config(path=CONF):
     c.setdefault('memo_dir', '~/ipad-memo')
     if not isinstance(c['memo_dir'], str) or not os.path.isabs(expand(c['memo_dir'])):
         raise ConfigError('memo_dir은 "~/ipad-memo"처럼 전체 경로로 적어야 함')
+    c['pc_name'] = str(c.get('pc_name') or socket.gethostname().split('.')[0]).strip()[:24]   # 세션 버튼 아래에 나올 이 PC의 이름
+    if '"' in c['pc_name'] or not c['pc_name'].isprintable():
+        raise ConfigError('pc_name은 따옴표 없는 24자까지의 이름이어야 함')
     c.setdefault('session_open', 'app')
     c['app_talk_key'] = str(c.get('app_talk_key', '105'))   # 105는 오른쪽 Ctrl 자리. 자판이 한글이라 한자 키로 바뀌어 있어도 같은 자리
     if not re.match(r'^[A-Za-z0-9_]{1,30}(\+[A-Za-z0-9_]{1,30}){0,3}$', c['app_talk_key']):
@@ -138,13 +144,14 @@ def load_config(path=CONF):
     if c['session_open'] not in OPEN_IN:
         raise ConfigError('session_open은 %s 중 하나여야 함' % ', '.join(OPEN_IN))
     ms = c.setdefault('machines', [])
-    if not isinstance(ms, list) or len(ms) > 6 or any(not isinstance(m, dict) or not str(m.get('name', '')).strip() or len(str(m['name'])) > 12
-                                                      or not other_pc.SSH_NAME.match(str(m.get('ssh', ''))) for m in ms) \
-            or len({str(m['name']) for m in ms}) != len(ms):
-        raise ConfigError('machines는 [{"name": "DGX", "ssh": "ssh에 쓰는 이름"}] 모양이어야 함 (6대까지, 이름은 12자까지)')
+    if not isinstance(ms, list) or len(ms) > 16 or any(other_pc.bad(m) for m in ms) or len({str(m['name']).strip() for m in ms}) != len(ms):
+        raise ConfigError('machines는 [{"name": "DGX", "ssh": "ssh에 쓰는 이름"}, {"name": "ROS", "docker": "컨테이너 이름"}] 모양이어야 함 (16대까지, 이름은 24자까지)')
     ls = c.setdefault('linked', [])
     if not isinstance(ls, list) or len(ls) > 20 or any(not isinstance(x, dict) or not str(x.get('name', '')).strip() or not link_id(x.get('link')) for x in ls):
         raise ConfigError('linked는 [{"name": "이름", "link": "https://claude.ai/code/session_..."}] 모양이어야 함')
+    for x in ls:
+        if x.get('used') and not used_at(x):
+            raise ConfigError('linked의 used는 "2026-12-23 11:38" 모양이어야 함')
     links = c.setdefault('app_links', {})
     if not isinstance(links, dict) or any(k not in claude_jump.LINKS or not re.match(r'^claude://\S*\{id\}\S*$', str(v)) for k, v in links.items()):
         raise ConfigError('app_links는 {"remote": "claude://...{id}"} 모양이어야 함')
@@ -155,6 +162,8 @@ def load_config(path=CONF):
         ns = p.setdefault('sessions', 0)
         if type(ns) is not int or not 0 <= ns <= 20:
             raise ConfigError('"%s" 쪽 sessions는 0에서 20 사이 숫자여야 함' % p.get('name', pi + 1))
+        if not isinstance(p.setdefault('calendar', False), bool) or p['calendar'] and (ns or p['buttons']):
+            raise ConfigError('"%s" 쪽: calendar는 true만 되고, 그 쪽에는 버튼이나 세션을 못 넣음' % p.get('name', pi + 1))
         if len(p['buttons']) + ns > 20:
             raise ConfigError('"%s" 쪽 버튼이 (세션 자리까지) 20개를 넘음' % p.get('name', pi + 1))
         for bi, b in enumerate(p['buttons']):
@@ -189,6 +198,14 @@ def load_config(path=CONF):
 def link_id(v):
     m = re.match(r'^(?:https://claude\.ai/code/)?session_([A-Za-z0-9]{4,80})$', str(v or ''))
     return m.group(1) if m else None
+
+
+def used_at(x):
+    """config의 linked에 적은 마지막으로 쓴 때. 이 PC의 시간대로 읽음."""
+    try:
+        return time.mktime(time.strptime(str(x.get('used') or ''), '%Y-%m-%d %H:%M'))
+    except (ValueError, OverflowError):
+        return 0.0
 
 
 def expand(arg):
@@ -398,6 +415,16 @@ def web_build():
     return h.hexdigest()[:12]
 
 
+def read_opened():
+    """{리모트 번호: [연 때, 처음 본 때]}"""
+    try:
+        with open(os.path.join(STATE_DIR, 'links.json'), encoding='utf-8') as f:
+            d = json.load(f)
+        return {k: [float(v[0]), float(v[1])] for k, v in d.items()}
+    except (OSError, ValueError, TypeError, AttributeError, IndexError, KeyError):
+        return {}
+
+
 class Hub:
     """세션 상태, 허용 요청, 아이패드에 보낼 화면 상태."""
 
@@ -417,7 +444,10 @@ class Hub:
         self.sel = None          # 마지막으로 연 세션
         self.usage = None
         self.far = {}            # 다른 컴퓨터마다 연결 상태
-        self.cal, self.cal_text, self.cal_next = {'ready': None}, '', 0.0
+        self.opened = read_opened()   # 링크로 넣은 세션을 마지막으로 연 때
+        self.app_mark, self.saved_links = None, None
+        self.parked = {}         # 연결이 끊긴 동안 맡아 둔 세션 상태. 다시 붙으면 이어서 씀
+        self.cal, self.cal_text, self.cal_next, self.cal_made = {'ready': None}, None, 0.0, {}
         self.cal_look = 0.0      # 아이패드가 캘린더를 마지막으로 본 때
         self.jump_lock = threading.Lock()
         self.poll_ok = None
@@ -491,8 +521,10 @@ class Hub:
             before = json.dumps(self.sessions, sort_keys=True, default=str)
             for r in rows:
                 old = self.sessions.get(r['id'])
-                if old and not old['host']:
-                    continue   # 이 PC에 있는 세션이 먼저
+                if old and old['host'] != host:
+                    continue   # 폴더를 같이 쓰는 도커에서는 같은 세션이 두 군데서 보임. 먼저 올라온 것만 씀
+                if not old and r['id'] in self.parked:
+                    self.sessions[r['id']] = self.parked.pop(r['id'])
                 s = self.session({'session_id': r['id']})
                 s.update(host=host, name=visible(r['name']), typed=r['typed'], remote=r['remote'] or s['remote'], fixed=True)
                 st = r['status']
@@ -519,7 +551,9 @@ class Hub:
             self.far[host] = {'ok': False, 'why': why, 'at': time.time()}
             gone = [k for k, s in self.sessions.items() if s['host'] == host]
             for k in gone:
-                del self.sessions[k]
+                self.parked[k] = self.sessions.pop(k)
+            for k in [k for k, s in self.parked.items() if time.time() - s['seen'] > 86400]:
+                del self.parked[k]
             if gone:
                 self.bump()
 
@@ -591,7 +625,7 @@ class Hub:
                     for r in rows if r['id'] not in self.sessions}
             when = {k: s['typed'] for k, s in self.mine().items()}
             when.update({k: self.used[k] for k in shut})
-            # 링크로 넣은 세션. 상태를 읽는 세션과 같은 것이면 거기에 링크만 보태고, 아니면 상태 모름으로 끝자리에 둠
+            # 링크로 넣은 세션. 상태를 읽는 세션과 같은 것이면 거기에 링크만 보태고, 아니면 상태 모름으로, 마지막으로 연 때에 맞춰 둠
             alone = {}
             for x in (self.config or {}).get('linked', []):
                 rid, nm = link_id(x['link']), visible(str(x['name']))[:60]
@@ -602,11 +636,14 @@ class Hub:
                     if len(own) == 1 and own[0]['host'] and not own[0]['remote']:
                         own[0]['remote'] = rid
                     continue
-                alone['link:' + rid] = {'id': 'link:' + rid, 'name': nm, 'cwd': '', 'link': True, 'closed': False, 'pid': None, 'remote': rid, 'host': str(x.get('host') or '')[:12]}
+                alone['link:' + rid] = {'id': 'link:' + rid, 'name': nm, 'cwd': '', 'link': True, 'closed': False, 'pid': None, 'remote': rid, 'host': visible(str(x.get('host') or ''))[:24]}
+                at = max(used_at(x), self.opened.setdefault(rid, [0.0, time.time()])[0])
+                when['link:' + rid] = at or self.opened[rid][1]   # 언제 열었는지 모르면 넣은 때로
+                if at:
+                    self.used['link:' + rid] = at
             shut.update(alone)
             order = sorted(when, key=lambda k: (-when[k], k))
-            take = min(len(alone), max(room // 3, room - len(order)))   # 언제 말했는지 몰라서, 빈자리나 셋 중 하나까지만
-            top = order[:room - take] + list(alone)[:take]
+            top = order[:room]
             slots = [k if k in top else None for k in self.slots[:room]]
             new = [k for k in top if k not in slots]
             for i in range(room):
@@ -636,20 +673,51 @@ class Hub:
             s['state'], s['detail'] = 'idle', ''
             self.bump()
 
+    def note_opened(self, found):
+        """링크 세션을 연 때를 적어 둠. 서버를 다시 켜도 순서가 남음."""
+        with self.cv:
+            old = json.dumps(self.opened)
+            for rid, at in found.items():
+                if rid in self.opened and at > self.opened[rid][0] + 5:
+                    self.opened[rid][0] = at
+            now = json.dumps(self.opened)
+        if now != old or now != self.saved_links:
+            self.saved_links = now
+            write_secret('links.json', now)
+
+    def look_links(self):
+        """링크로 넣은 세션을 앱에서 열었는지. 앱 창 제목과 앱 기록을 봄. 앱의 로그인 정보는 안 건드림."""
+        with self.cv:
+            links = [dict(s) for s in self.closed.values() if s.get('link')]
+            every = [dict(s) for s in self.mine().values()] + links
+        if not links:
+            return
+        found, self.app_mark = claude_jump.opened_in_app(self.app_mark)
+        idle = claude_jump.idle_seconds()
+        front = claude_jump.app_showing(every) if idle is not None and idle < 10 else None
+        if front and front.startswith('link:'):
+            rid = front[5:]
+            if time.time() - self.opened.get(rid, [0])[0] > 60:
+                found[rid] = time.time() - idle
+        self.note_opened(found)
+
     def look(self):
         """끝난 세션을 PC에서 봤는지. 그 세션 창이 맨 앞에 있고, 끝난 뒤에 키보드나 마우스를 만졌을 때만 본 걸로 침."""
         with self.cv:
-            fresh = [dict(s) for s in self.mine().values() if s['state'] in ('done', 'error') and not s['host']]
+            every = [dict(s) for s in self.mine().values()]
+        fresh = [s for s in every if s['state'] in ('done', 'error')]
         if not fresh:
             return
         saw = set()
         for s in fresh:
+            if s['host']:
+                continue
             if s['apped'] is None:
                 s['apped'] = bool(claude_jump.app_record(s['id']))
             if s['apped'] and claude_jump.app_focused(s['id']) > s['since'] + 1:
                 saw.add(s['id'])
         idle = claude_jump.idle_seconds()
-        front = claude_jump.looking_at(fresh) if idle is not None else None
+        front = claude_jump.app_showing(every) or claude_jump.looking_at([s for s in fresh if not s['host']]) if idle is not None else None
         with self.cv:
             for f in fresh:
                 s = self.sessions.get(f['id'])
@@ -701,12 +769,27 @@ class Hub:
                 self.usage = new
                 self.bump()
 
-    def calendar_days(self):
+    def calendar_days(self, first='', days=7):
+        """first부터 며칠. 달과 주를 넘길 때마다 다시 계산하지 않게 최근 것은 남겨 둠."""
         today = time.strftime('%Y-%m-%d')
+        try:
+            day = datetime.datetime.strptime(str(first or today), '%Y-%m-%d').date()
+            days = min(42, max(1, int(days)))
+            if abs(day.year - int(today[:4])) > 10:
+                raise ValueError
+        except (ValueError, TypeError):
+            return {'ready': True, 'error': '그 날짜는 못 보여줘', 'days': [], 'today': today}
         with self.cv:
-            c = dict(self.cal)
-        if c.get('days') and c['days'][0]['date'] != today:   # 날이 바뀌면 받아 둔 내용으로 다시 계산
-            c['days'], c['odd'] = lab_calendar.agenda(self.cal_text)
+            c, evs = dict(self.cal, today=today), self.cal_text
+        if evs is not None:
+            k = (c.get('at'), day, days)
+            got = self.cal_made.get(k)
+            if not got:
+                got = lab_calendar.agenda(evs, day, days)
+                if len(self.cal_made) > 40:
+                    self.cal_made = {}
+                self.cal_made[k] = got
+            c['days'], c['odd'] = got
         return c
 
     def read_calendar(self):
@@ -720,16 +803,13 @@ class Hub:
             new = {'ready': False}
         else:
             try:
-                text = lab_calendar.fetch(url)
-                self.cal_text = text
+                evs = lab_calendar.blocks(lab_calendar.fetch(url))
                 new = {'ready': True, 'at': time.time(), 'error': ''}
             except lab_calendar.CalendarError as e:
-                new = {'ready': True, 'at': self.cal.get('at', 0), 'error': str(e)}
+                evs, new = self.cal_text, {'ready': True, 'at': self.cal.get('at', 0), 'error': str(e)}
                 log('캘린더:', e)
-            days, odd = lab_calendar.agenda(self.cal_text) if self.cal_text else ([], 0)
-            new.update(days=days, odd=odd)
         with self.cv:
-            self.cal = new
+            self.cal, self.cal_text, self.cal_made = new, evs if url else None, {}
 
     def jump(self, sid):
         with self.cv:
@@ -744,6 +824,8 @@ class Hub:
             ok, msg = claude_jump.go(s, c.get('session_open', 'app'), c.get('app_links'))
         finally:
             self.jump_lock.release()
+        if ok and sid.startswith('link:'):
+            self.note_opened({sid[5:]: time.time()})
         if ok:
             with self.cv:
                 self.sel = sid if sid in self.sessions else None
@@ -960,15 +1042,16 @@ class Hub:
 
     def snapshot(self):
         now = time.time()
+        here = (self.config or {}).get('pc_name', '')
         ses = []
         for s in self.mine().values():
             st = 'ask' if self.pending_for(s['id']) else s['state']
-            ses.append({'id': s['id'], 'name': s['name'], 'state': st, 'detail': s['detail'], 'born': s['born'], 'host': s['host'], 'sel': s['id'] == self.sel,
+            ses.append({'id': s['id'], 'name': s['name'], 'state': st, 'detail': s['detail'], 'born': s['born'], 'host': s['host'], 'pc': s['host'] or here, 'sel': s['id'] == self.sel,
                         'since': round(now - (s['typed'] if st == 'idle' else s['since'])), 'quiet': round(now - s['seen'])})
         ses.sort(key=lambda x: (x['born'], x['id']))
         by = {s['id']: s for s in ses}
         slots = [by.get(k) or (dict({x: self.closed[k][x] for x in ('id', 'name')}, state='link' if self.closed[k].get('link') else 'closed',
-                                    host=self.closed[k].get('host', ''), since=round(now - self.used.get(k, now)), sel=False)
+                                    host=self.closed[k].get('host', ''), pc=self.closed[k].get('host', '') if self.closed[k].get('link') else here, since=round(now - self.used[k]) if k in self.used else None, sel=False)
                                if k in self.closed else None) for k in self.slots]
         aim = self.target()[0]
         ans = None
@@ -999,7 +1082,7 @@ class Hub:
                 if (pi, bi) in self.missing:
                     o['missing'] = self.missing[(pi, bi)]
                 bs.append(o)
-            pages.append({'name': p.get('name', str(pi + 1)), 'buttons': bs, 'sessions': p.get('sessions', 0), 'first': first})
+            pages.append({'name': p.get('name', str(pi + 1)), 'buttons': bs, 'sessions': p.get('sessions', 0), 'first': first, 'calendar': bool(p.get('calendar'))})
             first += p.get('sessions', 0)
         return {'v': self.version, 'now': now, 'sessions': ses, 'slots': slots, 'answer': ans, 'requests': req, 'pages': pages,
                 'stats': self.stats, 'usage': self.usage or {}, 'error': self.config_error, 'build': self.build}
@@ -1089,28 +1172,32 @@ def far_loop():
     busy = {}
 
     def one(name, host):
-        wait = 0
+        again, tries, was = 0.0, 0, True
         while busy.get(name) == host:
-            if not HUB.watching() or wait > 0:
+            now = HUB.watching()
+            if now and not was and tries:   # 아이패드를 다시 켰으면 오래 안 기다리고 한 번 해 봄
+                again, tries = min(again, time.time() + 3), min(tries, 1)
+            was = now
+            if not now or time.time() < again:
                 time.sleep(1)
-                wait -= 1
                 continue
-            seen = [time.time()]
+            seen, good = [time.time()], []
 
             def alive():
                 if HUB.watching():
                     seen[0] = time.time()
                 return busy.get(name) == host and time.time() - seen[0] < 120
             try:
-                why = other_pc.watch(host, lambda rows: HUB.far_rows(name, rows), alive)
+                why = other_pc.watch(host, lambda rows: (good.append(1) if not good else None, HUB.far_rows(name, rows)), alive)
             except Exception as e:
                 why = '읽기 오류 (%s)' % type(e).__name__
             if why:
                 HUB.far_lost(name, why)
-                wait = 30
+                tries = 1 if good else tries + 1
+                again = time.time() + other_pc.pause(why, tries)
         HUB.far_lost(name, '설정에서 뺌')
     while True:
-        want = {str(m['name']): str(m['ssh']) for m in (HUB.config or {}).get('machines', [])}
+        want = {str(m['name']).strip(): m for m in (HUB.config or {}).get('machines', [])}
         for k in [k for k in busy if want.get(k) != busy[k]]:
             del busy[k]
         for k, h in want.items():
@@ -1143,6 +1230,7 @@ def background():
                 HUB.poll_sessions()
                 HUB.place()
                 HUB.look()
+                HUB.look_links()
                 HUB.read_usage()
             if HUB.watching() and n % 2 == 0:
                 st = {}
@@ -1291,7 +1379,10 @@ class Handler(BaseHTTPRequestHandler):
             HUB.cal_look = time.time()
             if d.get('again') and time.time() - HUB.cal.get('at', 0) > 20:
                 HUB.cal_next = 0.0
-            return self.send(200, HUB.calendar_days())
+            if d.get('open'):
+                spawn(['xdg-open', CAL_WEB])
+                return self.send(200, {'ok': True})
+            return self.send(200, HUB.calendar_days(d.get('from'), d.get('days', 7)))
         if self.path == '/api/memo':
             return self.api_memo(d)
         if self.path == '/api/memo_open':
@@ -1440,6 +1531,9 @@ def set_calendar():
         print('저장 안 했어:', e)
         if str(e) == '주소 모양이 달라':
             print('https://calendar.google.com/calendar/ical/ 로 시작하고 .ics로 끝나는 주소여야 해.')
+        elif '공개 주소야' in str(e) and '비공개' not in str(e):
+            print('비공개 주소는 가운데가 private-로 시작해. 설정 화면의 "캘린더 통합"에서 "iCal 형식의 비공개 주소"라고 적힌 칸을 복사해줘.')
+            print('그 칸이 없으면 네 계정에 권한이 없는 거야. 캘린더 주인한테 부탁해야 해.')
         return 1
     write_secret('calendar.url', url)
     print('됐어. 앞으로 7일에 일정 %d개를 읽었어. 아이패드의 캘린더 버튼을 눌러봐.' % sum(len(d['items']) for d in days))
@@ -1469,27 +1563,34 @@ def show_usage():
     return 0
 
 
-def add_machine(name, host):
-    """다른 컴퓨터를 등록. 정말 읽히는지 먼저 해 보고, 되면 config.json에 한 줄 넣음."""
-    if not name or not host or not other_pc.SSH_NAME.match(host) or len(name) > 12 or '"' in name or '\\' in name:
-        print('이렇게 써줘: python3 deck.py machine DGX ssh에쓰는이름   (예: machine DGX bon@192.168.0.7)')
+def add_machine(kind, args):
+    """다른 컴퓨터나 도커 컨테이너를 등록. 정말 읽히는지 먼저 해 보고, 되면 config.json에 한 줄 넣음.
+    끝에 '나중에'를 붙이면 꺼져 있어도 등록해 두고, 켜지면 나옴."""
+    later = '나중에' in args or 'later' in args
+    args = [a for a in args if a not in ('나중에', 'later')] + ['', '', '']
+    m = {'name': args[0].strip(), kind: args[1]}
+    if kind == 'docker' and args[2]:
+        m['user'] = args[2]
+    if other_pc.bad(m):
+        print('이렇게 써줘: python3 deck.py %s' % ('docker ROS 컨테이너이름 [사용자]' if kind == 'docker' else 'machine DGX ssh에쓰는이름   (예: machine DGX bon@192.168.0.7)'))
+        print('이름은 24자까지, 따옴표 없이.')
         return 1
     got = []
-    why = other_pc.watch(host, got.append, lambda: not got)
-    if not got:
-        print('등록 안 했어. %s: %s' % (host, why))
-        if '키로' in why:
-            print('ssh-copy-id %s 로 키를 한 번 넣어야 해. 비밀번호는 네가 직접 치면 돼.' % host)
+    why = other_pc.watch(m, got.append, lambda: not got)
+    if why and not (later and why in other_pc.LATER):
+        print('등록 안 했어. %s: %s' % (args[1], why))
+        if why == other_pc.KEY:
+            print('ssh-copy-id %s 로 키를 한 번 넣어야 해. 비밀번호는 네가 직접 치면 돼.' % args[1])
+        elif why in other_pc.LATER:
+            print("지금 꺼져 있는 거면 명령 끝에 '나중에'를 붙여. 등록해 두고 켜지면 나와.")
         return 1
     if why:
-        print('등록 안 했어. %s: %s' % (host, why))
-        return 1
-    print('읽혔어. 네가 말한 적 있는 켜진 세션 %d개' % len(got[0]))
-    for r in got[0]:
-        print(' - %s: %s, %s' % (visible(r['name']), r['status'], '앱으로 열 수 있음' if r['remote'] else '리모트 번호를 못 찾아서 아직 못 엶'))
+        print('지금은 안 읽혀 (%s). 등록해 두고, 켜지면 나오게 할게.' % why)
+    else:
+        show_far(got[0])
     with open(CONF, encoding='utf-8') as f:
         raw = f.read()
-    ms = [m for m in load_config().get('machines', []) if m['name'] != name] + [{'name': name, 'ssh': host}]
+    ms = [x for x in load_config().get('machines', []) if str(x['name']).strip() != m['name']] + [m]
     line = '  "machines": %s,' % json.dumps(ms, ensure_ascii=False)
     lines = raw.split('\n')
     old = [i for i, ln in enumerate(lines) if re.match(r'^\s*"machines"\s*:\s*\[.*\],\s*$', ln)]
@@ -1500,12 +1601,62 @@ def add_machine(name, host):
         print('config.json에 직접 넣어줘:', line.strip())
         return 1
     else:
-        lines[here[0]:here[0]] = ['  // 세션을 같이 보여줄 다른 컴퓨터. 비밀번호 없이 ssh로 들어가지는 곳만', line]
-    return swap_config('\n'.join(lines), '%s를 등록했어.' % name)
+        lines[here[0]:here[0]] = ['  // 세션을 같이 보여줄 다른 컴퓨터와 도커. ssh는 비밀번호 없이 들어가지는 곳만', line]
+    return swap_config('\n'.join(lines), '%s 등록했어.' % m['name'])
+
+
+def show_far(rows):
+    print('읽혔어. 네가 말한 적 있는 켜진 세션 %d개' % len(rows))
+    for r in rows:
+        print(' - %s: %s, %s' % (visible(r['name']), r['status'], '앱으로 열 수 있음' if r['remote'] else '리모트 번호를 못 찾아서 아직 못 엶'))
+
+
+def show_machines(conf):
+    """등록한 컴퓨터를 하나씩 읽어 봄. 같은 세션이 두 군데서 보이면 알려줌."""
+    ms, out = conf.get('machines', []), {}
+    if not ms:
+        print('등록한 컴퓨터가 없어.')
+
+    def one(m):
+        got = []
+        why = other_pc.watch(m, got.append, lambda: not got)
+        out[m['name']] = (why, got[0] if got else [])
+    ts = [threading.Thread(target=one, args=(m,), daemon=True) for m in ms]
+    [t.start() for t in ts]
+    [t.join(25) for t in ts]
+    where = {r['sessionId']: ['이 PC'] for r in claude_jump.list_sessions() or []}
+    for m in ms:
+        why, rows = out.get(m['name'], ('답이 없어', []))
+        print('\n%s (%s)' % (m['name'], 'docker ' + m['docker'] if 'docker' in m else 'ssh ' + m['ssh']))
+        print(why) if why else show_far(rows)
+        for r in rows:
+            where.setdefault(r['id'], []).append(m['name'])
+    twice = [v for v in where.values() if len(v) > 1]
+    if twice:
+        print('\n두 군데서 보이는 세션 %d개 (%s). 버튼에는 하나만 나와.' % (len(twice), ', '.join(sorted({' + '.join(v) for v in twice}))))
+    return 0
+
+
+def list_end(raw, name):
+    """config.json 글자에서 "name": [ ... ] 의 마지막 항목이 끝나는 자리. 주석과 따옴표 안은 건너뜀. 없으면 None."""
+    toks = list(re.finditer(r'"(?:[^"\\\n]|\\.)*"|//[^\n]*|[\[\]{},:]|[^\s"\[\]{},:/]+', raw))
+    toks = [t for t in toks if not t.group().startswith('//')]
+    deep, inside = 0, None
+    for i, t in enumerate(toks):
+        s = t.group()
+        if s in '[{':
+            deep += 1
+            if deep == 2 and s == '[' and [x.group() for x in toks[i - 2:i]] == ['"%s"' % name, ':']:
+                inside = i
+        elif s in ']}':
+            deep -= 1
+            if deep == 1 and inside is not None:
+                return toks[i - 1].end() if i - 1 > inside and toks[i - 1].group() == '}' else None
+    return None
 
 
 def new_calendar_button():
-    """config.json의 구글 캘린더 버튼 줄만 아이패드에서 보는 버튼으로 바꿈. 나머지는 한 글자도 안 바꿈."""
+    """config.json에 캘린더 쪽을 더하고, 구글 캘린더 버튼은 아이패드에서 보는 버튼으로 바꿈. 나머지는 한 글자도 안 바꿈."""
     with open(CONF, encoding='utf-8') as f:
         raw = f.read()
     lines, did = raw.split('\n'), []
@@ -1513,13 +1664,21 @@ def new_calendar_button():
         if ln.lstrip().startswith('//'):
             continue
         new = re.sub(r'"url"\s*:\s*"https://calendar\.google\.com[^"]*"', '"show": "calendar"', ln)
-        if new != ln:
-            did.append('캘린더')
+        if new != ln and '버튼' not in did:
+            did.append('버튼')
         lines[i] = new
+    out = '\n'.join(lines)
+    if not any(p.get('calendar') for p in load_config()['pages']):
+        at = list_end(out, 'pages')
+        if at is None:
+            print('config.json의 pages에 이 줄을 직접 넣어줘: {"name": "캘린더", "calendar": true, "buttons": []}')
+            return 1
+        out = out[:at] + ',\n    // 연구실 캘린더. 한 달과 일주일을 화면 전체로 보기만 함\n    {"name": "캘린더", "calendar": true, "buttons": []}' + out[at:]
+        did.append('쪽')
     if not did:
-        print('바꿀 캘린더 버튼이 없어. 이미 바꿨거나 네가 고친 버튼이야.')
+        print('이미 캘린더 쪽이 있어. 바꿀 게 없어.')
         return 0
-    return swap_config('\n'.join(lines), '캘린더 버튼을 아이패드에서 보는 걸로 바꿨어.')
+    return swap_config(out, '아래 탭에 캘린더를 넣었어.' if '쪽' in did else '캘린더 버튼을 아이패드에서 보는 걸로 바꿨어.')
 
 
 def show_sessions(conf, name):
@@ -1683,7 +1842,11 @@ def swap_config(out, done):
         os.unlink(tmp)
         print('못 바꿨어. config.json은 그대로야:', e)
         return 1
-    keep = CONF + time.strftime('.before-%Y%m%d-%H%M%S')
+    first = keep = CONF + time.strftime('.before-%Y%m%d-%H%M%S')
+    n = 1
+    while os.path.exists(keep):   # 같은 초에 두 번 바꿔도 앞의 것을 안 덮음
+        n += 1
+        keep = '%s-%d' % (first, n)
     shutil.copy2(CONF, keep)
     os.replace(tmp, CONF)
     print('%s 전 설정은 %s에 남겨 뒀어.' % (done, os.path.basename(keep)))
@@ -1713,7 +1876,11 @@ def main():
     if cmd == 'newmain':
         return new_main()
     if cmd == 'machine':
-        return add_machine(*(sys.argv[2:4] + ['', ''])[:2])
+        return add_machine('ssh', sys.argv[2:])
+    if cmd == 'docker':
+        return add_machine('docker', sys.argv[2:])
+    if cmd == 'machines':
+        return show_machines(conf)
     if cmd == 'newcal':
         return new_calendar_button()
     if cmd == 'calendar':
