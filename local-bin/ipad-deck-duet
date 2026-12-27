@@ -1,0 +1,16 @@
+#!/bin/bash
+# 아이패드 버튼판 Duet: 크롬 전용 창이 있으면 앞으로, 없으면 새로 엶
+CLASS='claude.ai__messages.Google-chrome'
+win() { wmctrl -lx | awk -v c="$CLASS" '$3 == c {print $1; exit}'; }
+
+# 빠르게 두 번 눌러도 창이 하나만 생기게, 먼저 누른 쪽이 끝날 때까지 기다림
+exec 9>"${XDG_RUNTIME_DIR:-/tmp}/ipad-deck-duet.lock"
+flock -w 20 9 || exit 1
+
+w=$(win)
+if [ -z "$w" ]; then
+  # 따로 띄워야 버튼판 서비스를 다시 켤 때 크롬이 같이 꺼지지 않음
+  systemd-run --user --collect -q google-chrome --app=https://claude.ai/messages 9>&- || exit 1
+  for _ in $(seq 75); do sleep 0.2; w=$(win); [ -n "$w" ] && break; done
+fi
+[ -n "$w" ] && wmctrl -i -a "$w"

@@ -1,0 +1,8 @@
+# 키가 들어 있는 것은 절대 올리지 않음
+*.xpi
+*.key
+calendar.url
+link.json
+# 자동 백업과 임시 파일
+config.json.*
+__pycache__/

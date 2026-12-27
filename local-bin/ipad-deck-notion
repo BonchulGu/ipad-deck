@@ -1,0 +1,14 @@
+#!/bin/bash
+# 아이패드 버튼판 노션: 페이지 번호를 받아 노션 앱(flatpak)에서 열고 창을 앞으로
+[[ $1 =~ ^[0-9a-f]{32}$ ]] || { echo "사용법: $0 페이지번호(32자)" >&2; exit 2; }
+APP=com.notion.app.desktop.notion
+win() { wmctrl -lx | awk 'tolower($3) ~ /^(com\.notion\.app\.desktop\.notion|notion)\./ {print $1; exit}'; }
+
+# 앱이 켜지는 동안 또 누르면 그 링크를 버리므로 차례로 처리
+exec 9>"${XDG_RUNTIME_DIR:-/tmp}/ipad-deck-notion.lock"
+flock -w 30 9 || exit 1
+
+# 따로 띄워야 버튼판 서비스를 다시 켤 때 노션이 같이 꺼지지 않음
+systemd-run --user --collect -q flatpak run "$APP" "notion://app.notion.com/p/$1" 9>&- || exit 1
+for _ in $(seq 100); do w=$(win); [ -n "$w" ] && break; sleep 0.2; done
+[ -n "$w" ] && wmctrl -i -a "$w"
