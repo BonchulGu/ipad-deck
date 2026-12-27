@@ -52,6 +52,14 @@ async function call(path, data, retry = true, signal) {
   return r.json();
 }
 
+/* 메일 목록은 서버가 연결 키로 암호화해서 보냄 */
+function unseal(r) {
+  const k = w => hmac(key, utf8('ipad-deck ' + w)); if (hmac(k('mail-mac'), utf8(r.n + ':' + r.box)) !== r.tag) throw new Error('tag');
+  const n = r.box.length / 2, out = new Uint8Array(n), ek = k('mail-enc');
+  for (let i = 0; i < n; i += 32) { const pad = hmac(ek, utf8(r.n + ':' + i / 32)); for (let q = i; q < Math.min(n, i + 32); q++) out[q] = parseInt(r.box.substr(q * 2, 2), 16) ^ parseInt(pad.substr((q - i) * 2, 2), 16); }
+  return JSON.parse(new TextDecoder().decode(out));
+}
+
 /* ---- 화면 ---- */
 let S = { v: -1, sessions: [], requests: [], pages: [], stats: {} };
 let icons = {}, page = Number(store.get('deck-page')) || 0, got = Date.now(), drawnPages = '', askId = null, askTimer = 0, toastTimer = 0, memo = store.get('deck-mode') === 'memo', calTemp = false, askOpen = false, build = '';
@@ -110,7 +118,7 @@ function icon(name) {
 }
 
 function drawKeys(force) {
-  const now = JSON.stringify([S.pages, page, memo, calTemp, (S.slots || []).map(s => s && [s.id, s.name, s.state, s.sel, s.pc]), S.answer]);
+  const now = JSON.stringify([S.pages, page, memo, calTemp, S.unread, (S.slots || []).map(s => s && [s.id, s.name, s.state, s.sel, s.pc]), S.answer]);
   if (!force && now === drawnPages) return;
   drawnPages = now; if (S.pages.length && page >= S.pages.length) page = 0;
   const g = $('grid'), t = $('tabs'), p = S.pages[page] || { buttons: [] }; g.textContent = ''; t.textContent = '';
@@ -133,9 +141,11 @@ function drawKeys(force) {
     if (b.missing) k.append(el('small', '', b.missing + ' 없음'));
     wire(k, () => tap(k, i, b)); g.append(k);
   }
-  S.pages.forEach((q, i) => { const b = el('button', '', q.name); if (i === page && !memo && !calTemp) b.setAttribute('aria-current', 'page'); b.onclick = () => goPage(i); t.append(b); });
-  const m = el('button', 'memo'); m.append(icon('pencil'), el('span', '', '메모')); if (memo) m.setAttribute('aria-current', 'page'); m.onclick = () => setMemo(true); t.append(m); showCal();
+  S.pages.forEach((q, i) => { const b = el('button', '', q.name); if (q.mail && S.unread) b.append(el('i', '', S.unread > 99 ? '99+' : String(S.unread))); if (i === page && !memo && !calTemp) b.setAttribute('aria-current', 'page'); b.onclick = () => goPage(i); t.append(b); });
+  const m = el('button', 'memo'); m.append(icon('pencil'), el('span', '', '메모')); if (memo) m.setAttribute('aria-current', 'page'); m.onclick = () => setMemo(true); t.append(m); showWide(); showCal(); showMail();
 }
+// 캘린더, 메일, 메모는 옆 칸까지 화면 전체를 씀
+function showWide() { const on = calOn() || mailOn(); $('grid').hidden = on; document.body.classList.toggle('wide', memo || on); }
 function goPage(i) { page = i; calTemp = false; store.set('deck-page', i); setMemo(false); }
 
 function wire(k, fn) {
@@ -173,9 +183,9 @@ async function tap(k, i, b) {
 // 메모를 쓰거나 웹 페이지를 볼 때는 화면을 안 가리고 알림 버튼만 띄움. 누르면 요청이 열림
 function drawAsk() {
   const r = S.requests[0], box = $('ask');
-  for (const a of ['view-alert', 'memo-alert', 'cal-alert']) { $(a).hidden = !r; if (r) $(a).textContent = 'Claude 허용 요청 ' + S.requests.length + '개'; }
+  for (const a of ['view-alert', 'memo-alert', 'cal-alert', 'mail-alert']) { $(a).hidden = !r; if (r) $(a).textContent = 'Claude 허용 요청 ' + S.requests.length + '개'; }
   if (!r) askOpen = false;
-  const show = !!r && (!(memo || calOn()) || askOpen);
+  const show = !!r && (!(memo || calOn() || mailOn()) || askOpen);
   box.hidden = !show; $('main').hidden = show;
   if (!show) { askId = null; return; }
   if (r.id !== askId) {
@@ -220,7 +230,7 @@ function calSpan(at) {
 function calStep(at, n) { if (calKind === 'week') return plus(at, 7 * n); const d = DAY(at); d.setDate(1); d.setMonth(d.getMonth() + n); return YMD(d); }
 function showCal() {
   const on = calOn(); if ($('cal').hidden === !on) return;
-  $('cal').hidden = !on; $('grid').hidden = on; document.body.classList.toggle('wide', memo || on); clearInterval(calTimer);
+  $('cal').hidden = !on; clearInterval(calTimer);
   if (!on) { calAt = ''; closeOne(); return; }
   drawCal(); loadCal(); calTimer = setInterval(loadCal, 60000);
 }
@@ -317,6 +327,81 @@ for (const k of ['touchend', 'touchcancel']) $('cal-days').addEventListener(k, (
   calSwiped = Date.now(); if (k === 'touchend' && Math.abs(d.dx) > 70) calGo(d.dx < 0 ? 1 : -1);
 });
 
+/* ---- 메일. 받은편지함 목록만 봄. 보내기, 지우기, 읽음 표시는 서버에 아예 없음 ---- */
+let mail = null, mailTimer = 0, mailNew = store.get('mail-all') !== '1', mailDrawn = '';
+function mailOn() { return !memo && !calTemp && !!(S.pages[page] || {}).mail; }
+function showMail() {
+  const on = mailOn(); if ($('mail').hidden === !on) return;
+  $('mail').hidden = !on; clearInterval(mailTimer);
+  if (!on) { mail = null; mailDrawn = ''; $('mail-list').textContent = ''; return; }   // 나가면 목록을 화면에서 지움
+  drawMail(); loadMail(); mailTimer = setInterval(loadMail, 15000);
+}
+async function loadMail() {
+  try { const m = unseal(await call('/api/mail', {})); if (!mailOn()) return; mail = m; mail.got = Date.now(); } catch (e) { mail = Object.assign({}, mail, { error: 'PC에 안 닿았어' }); }
+  drawMail();
+}
+function mailWhen(at) {
+  const d = new Date(at * 1000), n = Math.round((DAY(YMD(new Date())) - DAY(YMD(d))) / 864e5), hm = String(d.getHours()).padStart(2, '0') + ':' + String(d.getMinutes()).padStart(2, '0');
+  return n <= 0 ? hm : n === 1 ? '어제 ' + hm : (d.getMonth() + 1) + '/' + d.getDate() + ' ' + WD[d.getDay()];
+}
+function drawMail() {
+  if ($('mail').hidden) return;
+  const m = mail, g = $('mail-list'), rows = ((m && m.rows) || []).filter(r => !mailNew || r.unread), late = m && m.ago > 200;
+  $('mail-title').textContent = '메일' + (m && m.rows ? ' 안 읽음 ' + m.unread : '');
+  $('mail-new').setAttribute('aria-pressed', String(mailNew)); $('mail-all').setAttribute('aria-pressed', String(!mailNew));
+  $('mail-note').textContent = !m || !m.rows ? '' : m.error || (late ? '썬더버드가 꺼진 것 같아. ' + ago(m.ago) + ' 전 목록이야' : '보낸 사람과 제목만 보여줘'); $('mail-note').className = m && (m.error || late) ? 'bad' : '';
+  const same = JSON.stringify([mailNew, rows, !!m, m && m.set, m && !m.rows && m.error, YMD(new Date())]); if (same === mailDrawn) return; mailDrawn = same; g.textContent = '';
+  if (!m || !m.rows) { g.append(el('li', 'none', !m ? '읽는 중이야.' : m.error ? m.error : m.set ? '썬더버드가 켜지면 목록이 나와.' : 'PC에서 한 번 준비해줘. PC 터미널에서 python3 ~/ipad-deck/deck.py newmail 을 실행하면 돼.')); return; }
+  for (const r of rows) { const li = el('li', (r.unread ? 'new' : '') + (r.star ? ' star' : '')); li.append(el('i'), el('b', '', r.from || '보낸 사람 없음'), el('span', '', r.subject || '제목 없음'), el('time', '', mailWhen(r.at))); g.append(li); }
+  if (!rows.length) g.append(el('li', 'none', mailNew ? '안 읽은 메일이 없어.' : '최근 2주 메일이 없어.'));
+}
+$('mail-new').onclick = () => { mailNew = true; store.set('mail-all', '0'); drawMail(); }; $('mail-all').onclick = () => { mailNew = false; store.set('mail-all', '1'); drawMail(); };
+$('mail-alert').onclick = () => { askOpen = true; drawAsk(); };
+$('mail-pc').onclick = async () => { let r; try { r = await call('/api/mail', { open: true }); } catch (e) { r = {}; } toast(r.ok ? 'PC에서 열었어' : 'PC에 안 닿았어'); };
+
+/* ---- 화면 켜두기. 웹 페이지는 아이패드의 자동 잠금 설정을 못 바꿔서, 켜둘 동안만 소리 없는 영상을 틀어 잠기지 않게 함.
+   http라 Wake Lock을 못 쓰고, 영상은 소리 트랙이 있고 loop가 아니어야 iPadOS가 화면을 안 끔 ---- */
+const AW = Object.assign({ mode: 'auto', off: 10, until: 0 }, (() => { try { return JSON.parse(store.get('awake') || '{}'); } catch (e) { return {}; } })());
+let film = null, filmOk = false, touched = Date.now(), wakeLock = null;
+const saveAwake = () => store.set('awake', JSON.stringify(AW));
+// 사람이 마지막으로 뭘 한 지 몇 초인지. 아이패드 터치, PC 키보드와 마우스, Claude한테 한 말 중 가장 최근
+function awayFor() { const mine = (Date.now() - touched) / 1000; return S.away == null ? mine : Math.min(mine, S.away + (Date.now() - got) / 1000); }
+function awakeWant() { return AW.mode === 'auto' ? awayFor() < AW.off * 60 : AW.mode === 'until' ? Date.now() < AW.until : AW.mode === 'always'; }
+fetch('/awake.mp4').then(r => r.arrayBuffer()).then(b => {
+  let s = ''; new Uint8Array(b).forEach(x => { s += String.fromCharCode(x); });
+  film = document.createElement('video'); film.id = 'film'; film.setAttribute('playsinline', ''); film.title = '화면 켜두는 중'; film.src = 'data:video/mp4;base64,' + btoa(s);
+  film.addEventListener('timeupdate', () => { if (film.currentTime > 50) film.currentTime = 0; }); film.addEventListener('pause', () => { filmOk = false; }); document.body.append(film);
+}).catch(() => {});
+async function hold(byHand) {   // 처음 한 번은 손으로 누른 순간에만 틀 수 있음
+  if (navigator.wakeLock) { if (!wakeLock) try { wakeLock = await navigator.wakeLock.request('screen'); wakeLock.addEventListener('release', () => { wakeLock = null; }); filmOk = true; return; } catch (e) { wakeLock = null; } else return; }
+  if (!film || (filmOk && !film.paused)) return;
+  try { await film.play(); filmOk = true; } catch (e) { filmOk = false; if (byHand) drawAwake(); }
+}
+function letGo() { if (wakeLock) { wakeLock.release(); wakeLock = null; } if (film && !film.paused) film.pause(); filmOk = false; }
+function tickAwake() {
+  if (AW.mode === 'until' && Date.now() >= AW.until) { AW.mode = 'auto'; saveAwake(); }
+  if (awakeWant()) { if (!document.hidden) hold(); } else letGo();
+  drawAwake();
+}
+function drawAwake() {
+  const left = Math.ceil((AW.until - Date.now()) / 60000), on = awakeWant(), t = AW.mode === 'auto' ? '사람 있으면 켜둠' : AW.mode === 'until' ? '화면 켜둠, ' + (left > 59 ? Math.floor(left / 60) + '시간 ' : '') + left % 60 + '분 더' : AW.mode === 'always' ? '화면 계속 켜둠' : '화면 켜두기 꺼짐';
+  $('awake').textContent = on && !filmOk ? t + ' (한 번 눌러줘)' : t; $('awake').className = AW.mode === 'none' ? '' : on && filmOk ? 'on' : 'wait';
+}
+function pick(id, list, now, fn) { const g = $(id); g.textContent = ''; for (const [v, t] of list) { const b = el('button', '', t); b.setAttribute('aria-pressed', String(v === now)); b.onclick = () => { fn(v); saveAwake(); tickAwake(); drawAwakeBox(); }; g.append(b); } }
+function drawAwakeBox() {
+  const left = AW.mode === 'until' ? 'until' : AW.mode;
+  pick('awake-mode', [['auto', '사람 있으면'], ['60', '1시간'], ['120', '2시간'], ['always', '계속'], ['none', '안 켜둠']], left, v => { if (v > 0) { AW.mode = 'until'; AW.until = Date.now() + v * 60000; } else AW.mode = v; });
+  if (AW.mode === 'until') { const h = Math.round((AW.until - Date.now()) / 60000) > 60 ? 2 : 1; $('awake-mode').children[h].setAttribute('aria-pressed', 'true'); }
+  pick('awake-off', [[3, '3분'], [5, '5분'], [10, '10분'], [20, '20분'], [30, '30분'], [60, '1시간']], AW.off, v => { AW.off = v; });
+  $('awake-auto').hidden = AW.mode !== 'auto';
+  $('awake-say').textContent = AW.mode === 'auto' ? '아이패드를 만지거나, 이 PC를 쓰거나, Claude한테 말하면 사람이 있는 걸로 봐. 놓은 뒤에는 아이패드의 자동 잠금 시간대로 꺼져.' : AW.mode === 'none' ? '아이패드에 정해 둔 자동 잠금 시간대로 꺼져.' : '시간이 지나거나 바꿀 때까지 화면이 안 꺼져.';
+}
+$('awake').onclick = () => { drawAwakeBox(); $('awake-box').hidden = false; }; $('awake-close').onclick = () => { $('awake-box').hidden = true; };
+$('awake-box').onclick = e => { if (e.target === $('awake-box')) $('awake-box').hidden = true; };
+// 아이패드를 다시 켜면 사람이 온 것. 바로 다시 붙잡고, 안 되면 다음에 누를 때 붙잡음
+document.addEventListener('visibilitychange', () => { if (document.hidden) return; touched = Date.now(); tickAwake(); });
+for (const k of ['pointerdown', 'touchend', 'click', 'keydown']) document.addEventListener(k, () => { touched = Date.now(); if (awakeWant()) hold(true); }, { capture: true, passive: true });
+
 /* ---- 메모: 글자는 아이패드의 손글씨 입력이 바꿔주고, 손글씨는 획을 그대로 그려서 PNG로 보냄 ---- */
 let inkOn = store.get('memo-kind') === 'ink', erasing = false, strokes = [], cur = null, penId = null, penSeen = store.get('pen') === '1', saving = false, tried = null, noteTimer = 0;
 try { strokes = JSON.parse(store.get('memo-ink') || '[]'); } catch (e) { strokes = []; }
@@ -327,7 +412,7 @@ function note(msg, bad) { const n = $('memo-note'); clearTimeout(noteTimer); n.t
 function setMemo(on) { memo = on; if (on) calTemp = false; askOpen = false; store.set('deck-mode', on ? 'memo' : 'deck'); if (!on) box.blur(); drawMemo(); drawKeys(true); drawAsk(); }
 function setKind(on) { inkOn = on; erasing = false; store.set('memo-kind', on ? 'ink' : 'text'); if (on) box.blur(); drawMemo(); }
 function drawMemo() {
-  document.body.classList.toggle('memo', memo); document.body.classList.toggle('wide', memo || calOn()); $('memo').hidden = !memo;
+  document.body.classList.toggle('memo', memo); $('memo').hidden = !memo;
   box.hidden = inkOn; ink.hidden = !inkOn; $('ink-undo').hidden = $('ink-erase').hidden = !inkOn;   // 손글씨일 때 글자칸을 숨겨야 글자 변환이 획을 안 뺏음
   $('kind-text').setAttribute('aria-pressed', String(!inkOn)); $('kind-ink').setAttribute('aria-pressed', String(inkOn)); $('ink-erase').setAttribute('aria-pressed', String(erasing));
   const empty = inkOn ? !strokes.length : !box.value.trim();
@@ -428,8 +513,8 @@ async function poll() {
 }
 document.addEventListener('visibilitychange', () => { if (!document.hidden) poll(); });
 for (const e of ['gesturestart', 'contextmenu', 'dblclick']) document.addEventListener(e, x => { if (x.target !== box) x.preventDefault(); });
-document.addEventListener('touchmove', e => { if (!e.target.closest('#sessions, #ask-body, #memo-text, #cal ul')) e.preventDefault(); }, { passive: false });
-setInterval(() => { drawClock(); drawSide(); tickAsk(); }, 1000);
-drawClock(); drawMemo();
+document.addEventListener('touchmove', e => { if (!e.target.closest('#sessions, #ask-body, #memo-text, #cal ul, #mail-list')) e.preventDefault(); }, { passive: false });
+setInterval(() => { drawClock(); drawSide(); tickAsk(); tickAwake(); }, 1000);
+drawClock(); drawAwake(); drawMemo();
 fetch('/icons.json').then(r => r.json()).then(j => { icons = j; $('cal-prev').replaceChildren(icon('arrow-left')); $('cal-next').replaceChildren(icon('arrow-right')); drawKeys(true); }).catch(() => {});
 poll();

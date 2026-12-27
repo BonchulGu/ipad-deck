@@ -10,6 +10,7 @@
   python3 deck.py machine DGX ssh이름      다른 컴퓨터의 세션도 보여주기 (되는지 해 보고 등록. 꺼져 있으면 끝에 '나중에')
   python3 deck.py docker ROS 컨테이너 [사용자]   이 PC의 도커 안 세션도 보여주기
   python3 deck.py machines   등록한 컴퓨터가 읽히는지 한 번에 보기
+  python3 deck.py newmail    아래 탭에 메일 쪽 넣고, 썬더버드에 넣을 파일 만들기
   python3 deck.py calendar   캘린더의 비공개 주소 넣기 (이 PC에만 저장, 화면에 안 보임)
   python3 deck.py usage      아이패드에 나올 Claude 사용량 보기
   python3 deck.py newkey     연결 키 새로 만들기 (전에 연결한 기기는 끊김)
@@ -40,6 +41,7 @@ import subprocess
 import sys
 import threading
 import time
+import zipfile
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import claude_jump
@@ -57,9 +59,11 @@ STATIC = {
     '/style.css': ('style.css', 'text/css; charset=utf-8'),
     '/icons.json': ('icons.json', 'application/json'),
     '/icon.png': ('icon.png', 'image/png'),
+    '/awake.mp4': ('awake.mp4', 'video/mp4'),
 }
 ACTIONS = ('url', 'view', 'keys', 'run', 'focus', 'claude', 'show')
 CAL_WEB = 'https://calendar.google.com'
+MAIL_WEB = 'https://outlook.office.com/mail/'
 CLAUDE_DO = ('next', 'talk', 'stop', 'answer1', 'answer2', 'answer3', 'answer4')
 OPEN_IN = ('app', 'web', 'terminal')
 KEY_RE = re.compile(r'^[A-Za-z0-9_]+(\+[A-Za-z0-9_]+)*$')
@@ -83,6 +87,24 @@ def read_secret(name, make):
     except FileNotFoundError:
         pass
     return write_secret(name, make())
+
+
+def peek_secret(name):
+    try:
+        with open(os.path.join(STATE_DIR, name), encoding='utf-8') as f:
+            return f.read().strip()
+    except OSError:
+        return ''
+
+
+def seal(key, data):
+    """메일 목록은 연결 키로 암호화해서 보냄. http라 같은 네트워크에서 그냥 엿보는 걸 막으려고.
+    HMAC-SHA256으로 만든 열쇠 줄기와 XOR하고, 끝에 확인표를 붙임. nonce는 매번 새로 뽑음."""
+    ek, mk = (hmac.new(key.encode(), b'ipad-deck ' + w, hashlib.sha256).hexdigest().encode() for w in (b'mail-enc', b'mail-mac'))
+    n = secrets.token_hex(16)
+    pad = b''.join(hmac.new(ek, ('%s:%d' % (n, i)).encode(), hashlib.sha256).digest() for i in range(len(data) // 32 + 1))
+    box = bytes(a ^ b for a, b in zip(data, pad)).hex()
+    return {'n': n, 'box': box, 'tag': hmac.new(mk, (n + ':' + box).encode(), hashlib.sha256).hexdigest()}
 
 
 def write_secret(name, value):
@@ -162,8 +184,9 @@ def load_config(path=CONF):
         ns = p.setdefault('sessions', 0)
         if type(ns) is not int or not 0 <= ns <= 20:
             raise ConfigError('"%s" 쪽 sessions는 0에서 20 사이 숫자여야 함' % p.get('name', pi + 1))
-        if not isinstance(p.setdefault('calendar', False), bool) or p['calendar'] and (ns or p['buttons']):
-            raise ConfigError('"%s" 쪽: calendar는 true만 되고, 그 쪽에는 버튼이나 세션을 못 넣음' % p.get('name', pi + 1))
+        for k in ('calendar', 'mail'):
+            if not isinstance(p.setdefault(k, False), bool) or p[k] and (ns or p['buttons'] or p['calendar'] and p.get('mail')):
+                raise ConfigError('"%s" 쪽: %s는 true만 되고, 그 쪽에는 버튼이나 세션을 못 넣음' % (p.get('name', pi + 1), k))
         if len(p['buttons']) + ns > 20:
             raise ConfigError('"%s" 쪽 버튼이 (세션 자리까지) 20개를 넘음' % p.get('name', pi + 1))
         for bi, b in enumerate(p['buttons']):
@@ -406,7 +429,7 @@ def describe(tool, ti):
 def web_build():
     """화면 파일이 바뀌면 달라지는 값. 바뀌면 아이패드가 알아서 새로 불러옴."""
     h = hashlib.sha256()
-    for name in ('index.html', 'app.js', 'style.css', 'icons.json'):
+    for name in ('index.html', 'app.js', 'style.css', 'icons.json', 'awake.mp4'):
         try:
             with open(os.path.join(WEB, name), 'rb') as f:
                 h.update(f.read())
@@ -444,6 +467,8 @@ class Hub:
         self.sel = None          # 마지막으로 연 세션
         self.usage = None
         self.far = {}            # 다른 컴퓨터마다 연결 상태
+        self.here = 0.0          # 사람이 마지막으로 PC를 만지거나 Claude한테 말한 때
+        self.mail = {}           # 썬더버드가 보내 준 메일 목록. 메모리에만 두고 파일이나 기록에 안 씀
         self.opened = read_opened()   # 링크로 넣은 세션을 마지막으로 연 때
         self.app_mark, self.saved_links = None, None
         self.parked = {}         # 연결이 끊긴 동안 맡아 둔 세션 상태. 다시 붙으면 이어서 씀
@@ -792,6 +817,38 @@ class Hub:
             c['days'], c['odd'] = got
         return c
 
+    def feel(self):
+        """사람이 있는지. 키보드나 마우스를 쓴 지 몇 초인지와 Claude한테 말한 때만 봄. 무슨 키를 눌렀는지는 안 봄."""
+        idle, now = claude_jump.idle_seconds(), time.time()
+        with self.cv:
+            last = max([now - idle if idle is not None else 0.0] + [s['typed'] for s in self.mine().values()])
+            back = last - self.here > 20 and now - last < 10   # 한동안 없다가 돌아옴. 아이패드가 바로 알게
+            self.here = max(self.here, min(last, now))
+            if back:
+                self.bump()
+
+    def take_mail(self, d):
+        """썬더버드 부가기능이 보낸 목록. 받아 두는 것은 보낸 사람, 제목, 시각, 읽었는지, 별표뿐."""
+        rows = []
+        for r in d.get('rows') if isinstance(d.get('rows'), list) else []:
+            if isinstance(r, dict) and isinstance(r.get('at'), (int, float)) and len(rows) < 150:
+                rows.append({'id': str(r.get('id'))[:40], 'from': visible(str(r.get('from') or ''))[:80], 'subject': visible(str(r.get('subject') or ''))[:200],
+                             'at': int(r['at']), 'unread': bool(r.get('unread')), 'star': bool(r.get('star'))})
+        rows.sort(key=lambda r: -r['at'])
+        with self.cv:
+            old = self.mail_unread()
+            if d.get('error'):
+                self.mail = dict(self.mail, error=visible(str(d['error']))[:80], seen=time.time())
+            else:
+                n = d.get('unread')
+                self.mail = {'rows': rows, 'unread': n if type(n) is int and n >= 0 else sum(r['unread'] for r in rows), 'boxes': d.get('boxes'), 'seen': time.time(), 'error': ''}
+            if self.mail_unread() != old:
+                self.bump()
+
+    def mail_unread(self):
+        """안 읽은 메일 수. 썬더버드 소식이 끊겼으면 None."""
+        return self.mail.get('unread') if time.time() - self.mail.get('seen', 0) < 200 else None
+
     def read_calendar(self):
         """캘린더를 10분마다 다시 받음. 주소는 STATE_DIR/calendar.url에만 있고 기록에 안 남김."""
         try:
@@ -1082,10 +1139,10 @@ class Hub:
                 if (pi, bi) in self.missing:
                     o['missing'] = self.missing[(pi, bi)]
                 bs.append(o)
-            pages.append({'name': p.get('name', str(pi + 1)), 'buttons': bs, 'sessions': p.get('sessions', 0), 'first': first, 'calendar': bool(p.get('calendar'))})
+            pages.append({'name': p.get('name', str(pi + 1)), 'buttons': bs, 'sessions': p.get('sessions', 0), 'first': first, 'calendar': bool(p.get('calendar')), 'mail': bool(p.get('mail'))})
             first += p.get('sessions', 0)
         return {'v': self.version, 'now': now, 'sessions': ses, 'slots': slots, 'answer': ans, 'requests': req, 'pages': pages,
-                'stats': self.stats, 'usage': self.usage or {}, 'error': self.config_error, 'build': self.build}
+                'stats': self.stats, 'usage': self.usage or {}, 'unread': self.mail_unread(), 'away': round(now - self.here) if self.here else None, 'error': self.config_error, 'build': self.build}
 
 
 HUB = Hub()
@@ -1226,6 +1283,8 @@ def background():
         try:
             HUB.reload_config()
             HUB.prune()
+            if HUB.watching():
+                HUB.feel()
             if HUB.watching() and n % 2 == 1:
                 HUB.poll_sessions()
                 HUB.place()
@@ -1326,7 +1385,7 @@ class Handler(BaseHTTPRequestHandler):
         with open(os.path.join(WEB, name), 'rb') as f:
             data = f.read()
         csp = ("default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self'; "
-               "connect-src 'self'; frame-src http: https:; base-uri 'none'; form-action 'none'")
+               "connect-src 'self'; media-src data:; frame-src http: https:; base-uri 'none'; form-action 'none'")
         self.send(200, data, ctype, [('Content-Security-Policy', csp)])
 
     do_HEAD = do_GET
@@ -1383,6 +1442,16 @@ class Handler(BaseHTTPRequestHandler):
                 spawn(['xdg-open', CAL_WEB])
                 return self.send(200, {'ok': True})
             return self.send(200, HUB.calendar_days(d.get('from'), d.get('days', 7)))
+        if self.path == '/api/mail':
+            if d.get('open'):
+                spawn(['xdg-open', MAIL_WEB])
+                return self.send(200, {'ok': True})
+            with HUB.cv:
+                m = dict(HUB.mail)
+            m['ago'] = round(time.time() - m['seen']) if m.get('seen') else None
+            m['set'] = os.path.exists(os.path.join(STATE_DIR, 'mail.key'))
+            m.pop('seen', None)
+            return self.send(200, seal(self.server.deck_key, json.dumps(m, ensure_ascii=False).encode()))
         if self.path == '/api/memo':
             return self.api_memo(d)
         if self.path == '/api/memo_open':
@@ -1437,7 +1506,7 @@ class Handler(BaseHTTPRequestHandler):
         self.send(200, {'ok': ok, 'msg': msg})
 
     def hook(self, body):
-        want = 'Bearer ' + self.server.hook_key
+        want = 'Bearer ' + (self.server.hook_key if self.path != '/hook/mail' else peek_secret('mail.key') or secrets.token_hex(16))
         if not self.peer().is_loopback or not hmac.compare_digest(
                 self.headers.get('Authorization', '').encode('utf-8', 'replace'), want.encode()):
             return self.send(401, {'error': 'hook key'})
@@ -1446,6 +1515,9 @@ class Handler(BaseHTTPRequestHandler):
             assert isinstance(d, dict)
         except (ValueError, AssertionError):
             return self.send(400, {'error': 'json'})
+        if self.path == '/hook/mail':
+            HUB.take_mail(d)
+            return self.send(200, {})
         if self.path == '/hook/event':
             HUB.event(d)
             return self.send(200, {})
@@ -1655,6 +1727,35 @@ def list_end(raw, name):
     return None
 
 
+def add_page(out, note, line):
+    """config.json 글자의 pages 끝에 한 쪽을 더함. 자리를 못 찾으면 None."""
+    at = list_end(out, 'pages')
+    if at is None:
+        print('config.json의 pages에 이 줄을 직접 넣어줘:', line)
+        return None
+    return out[:at] + ',\n    // %s\n    %s' % (note, line) + out[at:]
+
+
+def new_mail():
+    """메일 쪽을 더하고, 썬더버드에 넣을 부가기능 파일을 만듦. 다른 설정은 그대로."""
+    conf = load_config()
+    if not any(p.get('mail') for p in conf['pages']):
+        with open(CONF, encoding='utf-8') as f:
+            out = add_page(f.read(), '받은 메일 목록. 보기만 함', '{"name": "메일", "mail": true, "buttons": []}')
+        if out is None or swap_config(out, '아래 탭에 메일을 넣었어.'):
+            return 1
+    k = peek_secret('mail.key') or write_secret('mail.key', secrets.token_hex(24))
+    path = os.path.join(HERE, 'ipad-deck-mail.xpi')
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, 'wb') as f, zipfile.ZipFile(f, 'w', zipfile.ZIP_DEFLATED) as z:
+        for name in ('manifest.json', 'mail.js'):
+            z.write(os.path.join(HERE, 'mail', name), name)
+        z.writestr('key.js', 'const DECK = %s;\n' % json.dumps({'port': conf['port'], 'key': k}))
+    print('썬더버드에 넣을 파일을 만들었어: %s' % path)
+    print('썬더버드에서 부가 기능 관리자 > 톱니바퀴 > 파일에서 부가 기능 설치로 이 파일을 골라. 이 파일은 남한테 주지 마.')
+    return 0
+
+
 def new_calendar_button():
     """config.json에 캘린더 쪽을 더하고, 구글 캘린더 버튼은 아이패드에서 보는 버튼으로 바꿈. 나머지는 한 글자도 안 바꿈."""
     with open(CONF, encoding='utf-8') as f:
@@ -1669,11 +1770,9 @@ def new_calendar_button():
         lines[i] = new
     out = '\n'.join(lines)
     if not any(p.get('calendar') for p in load_config()['pages']):
-        at = list_end(out, 'pages')
-        if at is None:
-            print('config.json의 pages에 이 줄을 직접 넣어줘: {"name": "캘린더", "calendar": true, "buttons": []}')
+        out = add_page(out, '연구실 캘린더. 한 달과 일주일을 화면 전체로 보기만 함', '{"name": "캘린더", "calendar": true, "buttons": []}')
+        if out is None:
             return 1
-        out = out[:at] + ',\n    // 연구실 캘린더. 한 달과 일주일을 화면 전체로 보기만 함\n    {"name": "캘린더", "calendar": true, "buttons": []}' + out[at:]
         did.append('쪽')
     if not did:
         print('이미 캘린더 쪽이 있어. 바꿀 게 없어.')
@@ -1883,6 +1982,8 @@ def main():
         return show_machines(conf)
     if cmd == 'newcal':
         return new_calendar_button()
+    if cmd == 'newmail':
+        return new_mail()
     if cmd == 'calendar':
         return set_calendar()
     if cmd == 'usage':

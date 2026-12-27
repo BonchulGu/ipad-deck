@@ -16,6 +16,7 @@
 <body>
 <aside id="side">
   <div id="clock"><b id="time">--:--</b><span id="date"></span></div>
+  <button id="awake"></button>
   <h2 id="side-title">Claude Code</h2>
   <ul id="sessions"></ul>
   <div id="usage" hidden></div>
@@ -43,10 +44,19 @@
       <b id="cal-title"></b><span id="cal-note" role="status"></span>
       <button id="cal-alert" hidden></button>
       <button id="cal-reload">새로고침</button><button id="cal-pc">PC에서 열기</button>
-      <div id="cal-kind" role="group" aria-label="보기"><button id="kind-week">일주일</button><button id="kind-month">한 달</button></div>
+      <div id="cal-kind" class="pick" role="group" aria-label="보기"><button id="kind-week">일주일</button><button id="kind-month">한 달</button></div>
     </header>
     <div id="cal-days"></div>
     <div id="cal-one" hidden><section class="day" role="dialog" aria-label="하루 일정"></section></div>
+  </div>
+  <div id="mail" hidden>
+    <header>
+      <b id="mail-title">메일</b><span id="mail-note" role="status"></span>
+      <button id="mail-alert" hidden></button>
+      <button id="mail-pc">PC에서 열기</button>
+      <div class="pick" role="group" aria-label="보기"><button id="mail-new">안 읽음</button><button id="mail-all">전체</button></div>
+    </header>
+    <ul id="mail-list"></ul>
   </div>
   <nav id="tabs"></nav>
 </main>
@@ -73,6 +83,19 @@
     <input id="pair-key" autocapitalize="none" autocorrect="off" autocomplete="off" spellcheck="false" maxlength="40" aria-label="연결 키">
     <button>연결</button>
   </form>
+</section>
+<section id="awake-box" hidden>
+  <div role="dialog" aria-label="화면 켜두기">
+    <h1>화면 켜두기</h1>
+    <p id="awake-say"></p>
+    <h2>방식</h2>
+    <div class="pick" id="awake-mode"></div>
+    <div id="awake-auto">
+      <h2>아무도 없으면 이만큼 뒤에 놓기</h2>
+      <div class="pick" id="awake-off"></div>
+    </div>
+    <button id="awake-close">닫기</button>
+  </div>
 </section>
 <div id="toast" role="status"></div>
 <script src="/app.js"></script>

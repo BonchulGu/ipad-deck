@@ -146,8 +146,9 @@ body.wide #main, body.wide #ask { grid-column: 1; }
 #cal #cal-alert { background: var(--signal); color: #2a1b00; }
 #cal-note { flex: 1; min-width: 0; color: var(--dim); font-size: 14px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 #cal-note.bad { color: #ff958d; }
-#cal-kind { display: flex; background: var(--key); border-radius: 14px; }
-#cal-kind button { background: none; color: var(--dim); } #cal-kind button[aria-pressed=true] { background: var(--ink); color: var(--ground); }
+.pick { display: flex; background: var(--key); border-radius: 14px; }
+#cal header .pick button, .pick button { height: 48px; padding: 0 17px; border-radius: 14px; font-weight: 600; white-space: nowrap; background: none; color: var(--dim); }
+#cal header .pick button[aria-pressed=true], .pick button[aria-pressed=true] { background: var(--ink); color: var(--ground); }
 #cal-days { flex: 1; min-height: 0; }
 #cal-days.week { display: grid; gap: 8px; grid-template-columns: repeat(7, minmax(0, 1fr)); }
 #cal-days.month { display: flex; flex-direction: column; gap: 4px; }
@@ -186,6 +187,33 @@ body.wide #main, body.wide #ask { grid-column: 1; }
 .day li b { display: block; font-size: 16px; line-height: 1.28; font-weight: 600; overflow-wrap: anywhere; }
 .day li small { display: block; font-size: 14px; color: var(--dim); overflow-wrap: anywhere; }
 .day li.over { opacity: .5; } .day li.none { border: 0; padding-left: 0; color: var(--faint); font-size: 15px; }
+
+/* 메일 */
+#mail { display: flex; flex-direction: column; gap: 12px; min-width: 0; min-height: 0; }
+#mail header { display: flex; align-items: center; gap: 10px; }
+#mail header > button { height: 48px; padding: 0 17px; border-radius: 14px; background: var(--key); font-weight: 600; white-space: nowrap; }
+#mail #mail-alert { background: var(--signal); color: #2a1b00; }
+#mail-title { font-size: 23px; font-weight: 700; margin: 0 6px 0 6px; white-space: nowrap; font-variant-numeric: tabular-nums; }
+#mail-note { flex: 1; min-width: 0; color: var(--dim); font-size: 14px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; } #mail-note.bad { color: #ff958d; }
+#mail-list { list-style: none; flex: 1; min-height: 0; overflow-y: auto; -webkit-overflow-scrolling: touch; background: var(--panel); border-radius: 18px; padding: 4px 18px; }
+#mail-list li { display: grid; grid-template-columns: 10px 200px minmax(0, 1fr) auto; column-gap: 14px; align-items: center; height: 54px; border-top: 1px solid var(--line); font-size: 17px; color: var(--dim); }
+#mail-list li:first-child { border-top: 0; }
+#mail-list i { width: 10px; height: 10px; border-radius: 50%; } #mail-list .new i { background: var(--web); }
+#mail-list b, #mail-list span { font-weight: 500; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; } #mail-list .new b, #mail-list .new span { color: var(--ink); font-weight: 600; }
+#mail-list .star span::before { content: "\2605  "; color: var(--signal); }
+#mail-list time { font-size: 15px; font-variant-numeric: tabular-nums; text-align: right; }
+#mail-list .none { display: block; padding: 18px 0; border: 0; }
+#tabs button i { display: inline-block; min-width: 22px; margin-left: 8px; padding: 0 6px; border-radius: 11px; background: var(--web); color: #06202f; font-style: normal; font-size: 14px; line-height: 22px; font-variant-numeric: tabular-nums; }
+
+/* 화면 켜두기 */
+#awake { align-self: flex-start; height: 34px; margin: 12px 0 0 2px; padding: 0 13px; border-radius: 17px; background: var(--key); color: var(--dim); font-size: 14px; font-weight: 600; white-space: nowrap; }
+#awake::before { content: ""; display: inline-block; width: 8px; height: 8px; margin-right: 8px; border-radius: 50%; background: var(--faint); vertical-align: 1px; } #awake.on::before { background: var(--go); } #awake.wait::before { background: var(--signal); }
+#awake-box { position: absolute; inset: 0; z-index: 4; display: grid; place-items: center; background: rgba(8, 11, 13, .72); }
+#awake-box > div { width: min(560px, 94%); padding: 24px 26px; border-radius: 20px; background: var(--panel); box-shadow: 0 0 0 1px var(--line); }
+#awake-box h1 { font-size: 24px; } #awake-box p { margin-top: 8px; font-size: 16px; line-height: 1.45; color: var(--dim); } #awake-box h2 { margin: 18px 0 8px; font-size: 15px; font-weight: 600; color: var(--dim); }
+#awake-box .pick button { flex: 1; padding: 0 6px; }
+#awake-close { width: 100%; height: 52px; margin-top: 22px; border-radius: 14px; background: var(--key-down); font-weight: 600; }
+#film { position: fixed; right: 0; bottom: 0; width: 2px; height: 2px; z-index: 0; pointer-events: none; }   /* 화면 안에 보여야 iPadOS가 안 끔 */
 
 #pair { position: absolute; inset: 0; z-index: 5; background: var(--ground); display: grid; place-items: center; }
 #pair form { width: 520px; max-width: 90vw; }
