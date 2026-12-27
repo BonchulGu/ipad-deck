@@ -25,12 +25,25 @@ LINKS = {'remote': 'claude://code/session_{id}', 'local': 'claude://resume?sessi
 WEB = 'https://claude.ai/code/session_{id}'
 
 
+OURS = [0.0, 0.0]   # 버튼판이 마지막으로 키를 대신 누른 때. 사람이 만진 것과 헷갈리지 않게
+
+
+def ours(argv, end=False):
+    if argv and argv[0] == 'xdotool':
+        OURS[1] = time.time()
+        if not end:
+            OURS[0] = OURS[1]
+
+
 def run(argv, timeout=5):
+    ours(argv)
     try:
         return subprocess.run(argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
                               timeout=timeout, env=clean_env())
     except (OSError, subprocess.SubprocessError):
         return None
+    finally:
+        ours(argv, True)
 
 
 def clean_env():
@@ -70,6 +83,7 @@ def claude_dir():
     return os.environ.get('CLAUDE_CONFIG_DIR') or os.path.join(HOME, '.claude')
 
 
+XLOCK = threading.Lock()
 XSS = None      # X에 물어보는 연결. 못 쓰면 False
 APP_FILE = {}   # 앱에서 만든 세션의 기록 파일
 SEEN = {}   # 대화 파일마다 읽은 데까지와 알아낸 것. 바뀐 만큼만 다시 읽음
@@ -168,13 +182,15 @@ def read_talk(path, rc=False):
             got = dict(info, typed=0.0, mark='', said='', title='', auto='')
             scan(data[cut:].split(b'\n'), got, rc)
             for k in ('title', 'auto', 'said'):   # 뒤에서부터 읽으니 먼저 나온 게 최신
-                info[k] = (info[k] if end < size else '') or got[k] or (info[k] if end < size else first[k])
+                info[k] = (info[k] if end < size else '') or got[k]
             info['cwd'] = info['cwd'] or got['cwd']
             if got['typed']:
                 info['typed'], info['mark'] = got['typed'], got['mark']
                 break
             info['typed'], info['mark'] = 0.0, ''
             rest, end = data[:cut], start
+    for k in ('title', 'auto', 'said'):
+        info[k] = info[k] or first[k]
     SEEN[path, rc] = (tail, info)
     return info
 
@@ -367,7 +383,8 @@ def idle_seconds():
             d = x.XOpenDisplay(None)
             XSS = (ss, d, x.XDefaultRootWindow(d)) if d else False
         i = IdleInfo()
-        return i.idle / 1000 if XSS and XSS[0].XScreenSaverQueryInfo(XSS[1], XSS[2], ctypes.byref(i)) else None
+        with XLOCK:   # 여러 곳에서 같이 물어봄
+            return i.idle / 1000 if XSS and XSS[0].XScreenSaverQueryInfo(XSS[1], XSS[2], ctypes.byref(i)) else None
     except (OSError, AttributeError, ctypes.ArgumentError):
         XSS = False
         return None
@@ -406,16 +423,28 @@ def looking_at(sessions):
     return hits[0] if len(set(hits)) == 1 else None
 
 
+def touched():
+    """사람이 이 PC를 마지막으로 만진 때. 버튼판이 대신 누른 키뿐이면 None."""
+    i = idle_seconds()
+    at = time.time() - i if i is not None else None
+    return None if at is None or OURS[0] - 0.3 <= at <= OURS[1] + 0.4 else at
+
+
+def named(title, sessions):
+    """클로드 앱 창 제목이 "세션 이름 — Claude"면 그 세션 번호. 같은 이름이 둘이면 None."""
+    m = re.match(r'^(.+?)\s+[\u2014\u2013-]\s+Claude$', title.strip())
+    if not m:
+        return None
+    hits = {s['id'] for s in sessions if m.group(1).strip() in {s.get('name'), s.get('raw')} | set(s.get('also') or ())}
+    return hits.pop() if len(hits) == 1 else None
+
+
 def app_showing(sessions):
     """클로드 앱이 맨 앞이고 창 제목이 "세션 이름 — Claude"면 그 세션 번호. 같은 이름이 둘이면 None.
     제목만 보는 거라 색을 바꾸는 데만 씀. 번호를 보낼 곳을 고르는 데는 안 씀."""
     now = active_window()
     w = next((x for x in windows() if x[0] == now and APP_CLASS.match(x[1])), None) if now else None
-    m = re.match(r'^(.+?)\s+[\u2014\u2013-]\s+Claude$', w[3].strip()) if w else None
-    if not m:
-        return None
-    hits = {s['id'] for s in sessions if m.group(1).strip() in {s.get('name'), s.get('raw')} | set(s.get('also') or ())}
-    return hits.pop() if len(hits) == 1 else None
+    return named(w[3], sessions) if w else None
 
 
 def app_focused(sid):

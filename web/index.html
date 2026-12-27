@@ -14,14 +14,13 @@
 <title>버튼판</title>
 </head>
 <body>
-<aside id="side">
-  <div id="clock"><b id="time">--:--</b><span id="date"></span></div>
-  <button id="awake"></button>
-  <h2 id="side-title">Claude Code</h2>
-  <ul id="sessions"></ul>
+<header id="top">
+  <div id="clock"><b id="time">--:--</b><span id="date"></span><button id="awake"></button></div>
+  <div id="pc" class="pick" role="group" aria-label="버튼이 눌릴 PC" hidden><button id="pc-here">리눅스</button><button id="pc-win">윈도우</button><button id="pc-auto">자동</button></div>
+  <div id="wait-room"><button id="wait" hidden><i></i><b></b><span></span></button></div>
   <div id="usage" hidden></div>
   <dl id="stats"></dl>
-</aside>
+</header>
 <main id="main">
   <div id="grid"></div>
   <div id="memo" hidden>
@@ -58,7 +57,6 @@
     </header>
     <ul id="mail-list"></ul>
   </div>
-  <nav id="tabs"></nav>
 </main>
 <section id="ask" hidden>
   <header><span id="ask-who"></span><span id="ask-left"></span></header>
@@ -72,6 +70,7 @@
     <button id="ask-allow">허용</button>
   </footer>
 </section>
+<nav id="tabs"></nav>
 <section id="view" hidden>
   <header><button id="view-back">버튼으로</button><b id="view-name"></b><button id="view-alert" hidden></button><button id="view-reload">새로고침</button></header>
   <iframe id="frame" sandbox="allow-scripts allow-same-origin allow-forms" referrerpolicy="no-referrer"></iframe>
@@ -97,6 +96,7 @@
     <button id="awake-close">닫기</button>
   </div>
 </section>
+<button id="news" hidden><i></i><b></b><span></span></button>
 <div id="toast" role="status"></div>
 <script src="/app.js"></script>
 </body>

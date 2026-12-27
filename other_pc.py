@@ -174,5 +174,5 @@ def clean(d):
         sid, rid = str(r['id']), r.get('remote')
         if re.match(r'^[0-9a-f-]{36}$', sid):
             out.append({'id': sid, 'name': str(r.get('name') or '')[:60], 'typed': float(r['typed']) + off, 'permission': bool(r.get('permission')),
-                        'status': str(r.get('status')), 'remote': rid if isinstance(rid, str) and re.match(r'^[A-Za-z0-9_-]{4,80}$', rid) else None})
+                        'status': str(r.get('status')), 'local': str(r['local']) if re.match(r'^[0-9a-fA-F-]{36}$', str(r.get('local'))) else None, 'remote': rid if isinstance(rid, str) and re.match(r'^[A-Za-z0-9_-]{4,80}$', rid) else None})
     return out

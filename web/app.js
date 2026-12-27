@@ -69,7 +69,9 @@ function toast(msg, stay) {
   const t = $('toast'); clearTimeout(toastTimer); t.textContent = msg; t.className = 'on' + (stay ? ' stay' : '');
   if (!stay) toastTimer = setTimeout(() => { t.className = ''; }, 2200);
 }
-function ago(s) { return s < 60 ? Math.max(0, Math.round(s)) + '초' : s < 3600 ? Math.floor(s / 60) + '분' : s < 86400 ? Math.floor(s / 3600) + '시간' : Math.floor(s / 86400) + '일'; }
+// 1초마다 바뀌는 숫자는 안 씀
+function since(s, on) { return s < 60 ? '방금' : ago(s) + (on ? '째' : ' 전'); }
+function ago(s) { return s < 60 ? '1분' : s < 3600 ? Math.floor(s / 60) + '분' : s < 86400 ? Math.floor(s / 3600) + '시간' : Math.floor(s / 86400) + '일'; }
 
 function resets(t, now) {
   const m = Math.max(1, Math.round((t - now) / 60)), d = new Date(t * 1000);
@@ -77,39 +79,44 @@ function resets(t, now) {
   return (d.getMonth() + 1) + '/' + d.getDate() + ' ' + '일월화수목금토'[d.getDay()] + ' ' + String(d.getHours()).padStart(2, '0') + ':' + String(d.getMinutes()).padStart(2, '0');
 }
 
+// 같은 글이면 화면을 안 건드림. 가만히 있을 때 아이패드가 쉬게
+function put(e, text) { if (e.textContent !== text) e.textContent = text; }
+function look(e, cls) { if (e.className !== cls) e.className = cls; }
+function show(e, on) { if (e.hidden === on) e.hidden = !on; }
+
 function drawClock() {
   const d = new Date();
-  $('time').textContent = String(d.getHours()).padStart(2, '0') + ':' + String(d.getMinutes()).padStart(2, '0');
-  $('date').textContent = (d.getMonth() + 1) + '월 ' + d.getDate() + '일 ' + '일월화수목금토'[d.getDay()] + '요일';
+  put($('time'), String(d.getHours()).padStart(2, '0') + ':' + String(d.getMinutes()).padStart(2, '0'));
+  put($('date'), (d.getMonth() + 1) + '/' + d.getDate() + ' ' + '일월화수목금토'[d.getDay()]);
 }
 
-function drawSide() {
-  const past = (Date.now() - got) / 1000, ul = $('sessions'); ul.textContent = '';
-  // 버튼 자리에 다 못 들어간 세션과, 답을 기다리는 세션만 옆에 보여줌
-  const room = Math.max(0, ...S.pages.map(p => p.sessions || 0)), slots = S.slots || [], list = room ? S.sessions.filter(s => s.state === 'ask') : S.sessions;
-  $('side-title').textContent = room ? '답 기다리는 세션' : 'Claude Code';
-  if (!list.length) ul.append(el('li', 'empty', S.sessions.length ? '지금은 없어.' : '켜져 있는 클로드 세션이 없어.'));
-  for (const s of list) {
-    const li = el('li', s.state), old = s.state === 'working' && s.quiet + past > 600;
-    const line = el('span'); line.append(el('em', '', STATE[s.state] + ' ' + ago(s.since + past)), old ? '  ' + ago(s.quiet + past) + '째 소식 없음' : s.detail ? '  ' + s.detail : '');
-    li.append(el('i'), el('b', '', (s.host ? s.host + ' ' : '') + (s.name || '이름 없음')), line); li.dataset.id = s.id;
-    ul.append(li);
-  }
-  document.querySelectorAll('#grid .ses').forEach(k => { const s = slots[k.dataset.slot]; if (s) k.querySelector('em span').textContent = s.since == null ? '' : ago(s.since + past) + (s.state === 'ask' || s.state === 'working' ? '째' : ' 전'); });
-  const us = $('usage'), u = S.usage || {}, now = got / 1000 + past + (S.now - got / 1000); us.textContent = '';
-  const rows = (u.rows || []).filter(w => !w.reset || w.reset > now); us.hidden = !rows.length; us.classList.toggle('many', rows.length > 4);
-  if (rows.length) { const t = el('h2', '', 'Claude 사용량'); t.append(el('small', '', u.at && now - u.at > 900 ? ago(now - u.at) + ' 전 값' : '초기화')); us.append(t); }
-  for (const w of rows) {
-    const p = el('p'), bar = el('div', 'bar' + (w.used >= 80 ? ' hot' : '')), f = el('u'); f.style.width = Math.min(100, w.used) + '%'; bar.append(f);
-    p.append(el('span', '', w.name), el('small', '', w.reset ? resets(w.reset, now) : ''), el('b', '', w.used + '%')); us.append(p, bar);
-  }
-  const dl = $('stats'), st = S.stats || {}; dl.textContent = '';
-  for (const [name, v, extra] of [['CPU', st.cpu], ['메모리', st.ram], ['GPU', st.gpu, st.temp]]) {
-    if (v == null) continue;
-    const d = el('div', v >= 90 ? 'hot' : ''), bar = el('div', 'bar'), u = el('u'); u.style.width = v + '%'; bar.append(u);
-    d.append(el('dt', '', name + (extra != null ? ' ' + extra + '°' : '')), el('dd', '', v + '%'), bar); dl.append(d);
-  }
+let pcWas = '';
+function drawPc() {
+  const p = S.pc; $('pc').hidden = !p; if (!p) { pcWas = ''; return; }
+  for (const m of ['here', 'win', 'auto']) { const b = $('pc-' + m); b.setAttribute('aria-pressed', String(p.mode === m)); b.className = (p.now === m ? 'now' : '') + (m === 'win' && !p.up ? ' off' : ''); }
+  const now = p.now + p.mode; if (pcWas && pcWas !== now) toast(p.now === 'win' ? (p.up ? '이제 윈도우에서 눌려' : '윈도우 PC가 안 붙어 있어') : '이제 리눅스에서 눌려'); pcWas = now;
 }
+for (const m of ['here', 'win', 'auto']) $('pc-' + m).onclick = async () => { try { await call('/api/pc', { mode: m }); } catch (e) { toast('PC에 안 닿았어'); } };
+const onPc = () => S.pc ? { pc: S.pc.now } : {};   // 화면에 보이는 PC를 같이 보냄. 누르는 순간 자동으로 바뀌어도 보던 PC에서 눌림
+
+let usageWas = '', statsWas = '';
+function drawTop() {
+  drawPc();
+  const past = (Date.now() - got) / 1000, asks = S.sessions.filter(s => s.state === 'ask'), w = $('wait'), a = asks.sort((p, q) => q.since - p.since)[0];
+  show(w, !!a);
+  if (a) { put(w.children[1], a.name || '이름 없음'); put(w.children[2], '답변 필요 ' + since(a.since + past, true) + (asks.length > 1 ? ', 모두 ' + asks.length + '개' : a.detail ? ', ' + a.detail : '')); w.dataset.id = a.id; }
+  document.querySelectorAll('#grid .ses').forEach(k => { const s = (S.slots || [])[k.dataset.slot]; if (s) put(k.querySelector('em span'), s.since == null ? '' : since(s.since + past, s.state === 'ask' || s.state === 'working')); });
+  const u = S.usage || {}, now = got / 1000 + past + (S.now - got / 1000), rows = (u.rows || []).filter(x => !x.reset || x.reset > now).slice(0, 5), old = u.at && now - u.at > 900;
+  const list = rows.map((x, i) => [x.name === '이번 주 전체' ? '1주' : x.name.replace('이번 주 ', ''), x.used, old && !i ? ago(now - u.at) + ' 전 값' : x.reset ? resets(x.reset, now).replace(/^\d+\/\d+ /, '') : '']), us = $('usage'), same = JSON.stringify(list);
+  if (same !== usageWas) { usageWas = same; show(us, !!rows.length); us.replaceChildren(...list.map(([n, v, t]) => meter(n, v, v >= 80, t))); }
+  const st = S.stats || {}, ls = [['CPU', st.cpu], ['메모리', st.ram], ['GPU' + (st.temp != null ? ' ' + st.temp + '°' : ''), st.gpu]].filter(x => x[1] != null), had = JSON.stringify(ls);
+  if (had !== statsWas) { statsWas = had; $('stats').replaceChildren(...ls.map(([n, v]) => meter(n, v, v >= 90))); }
+}
+function meter(name, v, hot, more) {
+  const d = el('div', hot ? 'hot' : ''), bar = el('div', 'bar'), f = el('u'); f.style.width = Math.min(100, v) + '%'; bar.append(f);
+  d.append(el('dt', '', name), el('dd', '', v + '%'), bar); if (more != null) d.append(el('small', '', more)); return d;
+}
+$('wait').onclick = () => jump($('wait'), $('wait').dataset.id);
 
 function icon(name) {
   const NS = 'http://www.w3.org/2000/svg', svg = document.createElementNS(NS, 'svg');
@@ -118,7 +125,7 @@ function icon(name) {
 }
 
 function drawKeys(force) {
-  const now = JSON.stringify([S.pages, page, memo, calTemp, S.unread, (S.slots || []).map(s => s && [s.id, s.name, s.state, s.sel, s.pc]), S.answer]);
+  const now = JSON.stringify([S.pages, page, memo, calTemp, S.unread, S.fresh, (S.slots || []).map(s => s && [s.id, s.name, s.state, s.sel, s.pc]), S.answer]);
   if (!force && now === drawnPages) return;
   drawnPages = now; if (S.pages.length && page >= S.pages.length) page = 0;
   const g = $('grid'), t = $('tabs'), p = S.pages[page] || { buttons: [] }; g.textContent = ''; t.textContent = '';
@@ -132,20 +139,24 @@ function drawKeys(force) {
   for (let i = 0; i < 20 - n; i++) {
     const b = p.buttons[i];
     if (!b) { g.append(el('div', 'gap')); continue; }
-    const k = el('button', 'key ' + (/^[a-z]+$/.test(b.color) ? b.color : '') + (b.missing ? ' off' : ''));
+    const k = el('button', 'key ' + (/^[a-z]+$/.test(b.color) ? b.color : '') + (b.missing || b.no ? ' off' : ''));
     if (b.answer) {   // 번호 버튼은 누구한테 가는지, 무슨 보기인지 같이 보여줌
       const a = S.answer, can = a && b.answer <= a.n; k.classList.add('num'); if (!can) k.classList.add('rest');
       k.append(el('strong', '', String(b.answer)), el('small', '', !can ? '' : a.labels[b.answer - 1] || a.name));
     } else k.append(icon(b.icon), el('span', '', b.live || b.label));
     if (b.live) k.classList.add('live');
-    if (b.missing) k.append(el('small', '', b.missing + ' 없음'));
+    if (b.missing || b.no) k.append(el('small', '', b.no || b.missing + ' 없음'));
     wire(k, () => tap(k, i, b)); g.append(k);
   }
-  S.pages.forEach((q, i) => { const b = el('button', '', q.name); if (q.mail && S.unread) b.append(el('i', '', S.unread > 99 ? '99+' : String(S.unread))); if (i === page && !memo && !calTemp) b.setAttribute('aria-current', 'page'); b.onclick = () => goPage(i); t.append(b); });
-  const m = el('button', 'memo'); m.append(icon('pencil'), el('span', '', '메모')); if (memo) m.setAttribute('aria-current', 'page'); m.onclick = () => setMemo(true); t.append(m); showWide(); showCal(); showMail();
+  S.pages.forEach((q, i) => {
+    const on = i === page && !memo && !calTemp, b = tab(q.name, icons[q.icon] ? q.icon : q.mail ? 'mail' : q.calendar ? 'calendar-days' : q.sessions ? 'house' : q.name === '웹' ? 'globe' : 'app-window', on, () => goPage(i));
+    if (q.mail && S.unread) { b.append(el('i', '', S.unread > 99 ? '99+' : String(S.unread))); b.classList.add('unread'); if (S.fresh) b.classList.add('fresh'); }
+    t.append(b);
+  });
+  const m = tab('메모', 'pencil', memo, () => setMemo(true)); m.classList.add('memo'); t.append(m); showWide(); showCal(); showMail();
 }
-// 캘린더, 메일, 메모는 옆 칸까지 화면 전체를 씀
-function showWide() { const on = calOn() || mailOn(); $('grid').hidden = on; document.body.classList.toggle('wide', memo || on); }
+function tab(name, pic, on, fn) { const b = el('button'); b.append(icon(pic), el('span', '', name)); if (on) b.setAttribute('aria-current', 'page'); b.onclick = fn; return b; }
+function showWide() { $('grid').hidden = memo || calOn() || mailOn(); }
 function goPage(i) { page = i; calTemp = false; store.set('deck-page', i); setMemo(false); }
 
 function wire(k, fn) {
@@ -155,16 +166,15 @@ function wire(k, fn) {
 }
 
 let jumping = false;
-// 목록은 1초마다 새로 그려져서, 누른 줄은 손가락 자리로 다시 찾음
-$('sessions').addEventListener('click', e => { const t = document.elementFromPoint ? document.elementFromPoint(e.clientX, e.clientY) : e.target, li = t && t.closest('li[data-id]'); if (li) jump(li, li.dataset.id); });
 async function jump(k, id) {
   if (jumping) return; jumping = true; k.classList.add('wait');
-  let r; try { r = await call('/api/jump', { id }); } catch (e) { r = { ok: false, msg: 'PC에 안 닿았어' }; }
+  let r; try { r = await call('/api/jump', Object.assign({ id }, onPc())); } catch (e) { r = { ok: false, msg: 'PC에 안 닿았어' }; }
   jumping = false; k.classList.remove('wait'); const c = r.ok ? 'ok' : 'bad'; k.classList.add(c); setTimeout(() => k.classList.remove(c), 450);
   if (r.msg || !r.ok) toast(r.msg || '실패했어');
 }
 
 async function tap(k, i, b) {
+  if (b.no) return toast('이 버튼은 윈도우에서 못 써');
   if (b.missing) return toast('PC에 ' + b.missing + '부터 설치해줘');
   if (b.view) return openView(b);
   if (b.show) { const c = S.pages.findIndex(p => p.calendar); if (c >= 0) goPage(c); else { calTemp = true; askOpen = false; drawKeys(true); drawAsk(); } return; }
@@ -174,7 +184,7 @@ async function tap(k, i, b) {
     setTimeout(() => { k.classList.remove('arm'); label.textContent = b.label; }, 2500); return;
   }
   if (b.confirm) { k.classList.remove('arm'); label.textContent = b.label; }
-  let r; try { r = await call('/api/press', { page, button: i, label: b.label }); } catch (e) { r = { ok: false, msg: 'PC에 안 닿았어' }; }
+  let r; try { r = await call('/api/press', Object.assign({ page, button: i, label: b.label }, onPc())); } catch (e) { r = { ok: false, msg: 'PC에 안 닿았어' }; }
   const c = r.ok ? 'ok' : 'bad'; k.classList.add(c); setTimeout(() => k.classList.remove(c), 450);
   if (r.msg || !r.ok) toast(r.msg || '실패했어');
 }
@@ -185,9 +195,10 @@ function drawAsk() {
   const r = S.requests[0], box = $('ask');
   for (const a of ['view-alert', 'memo-alert', 'cal-alert', 'mail-alert']) { $(a).hidden = !r; if (r) $(a).textContent = 'Claude 허용 요청 ' + S.requests.length + '개'; }
   if (!r) askOpen = false;
-  const show = !!r && (!(memo || calOn() || mailOn()) || askOpen);
-  box.hidden = !show; $('main').hidden = show;
-  if (!show) { askId = null; return; }
+  const open = !!r && (!(memo || calOn() || mailOn()) || askOpen);
+  box.hidden = !open; $('main').hidden = open; clearInterval(askTick);
+  if (!open) { askId = null; return; }
+  askTick = setInterval(tickAsk, 1000);
   if (r.id !== askId) {
     askId = r.id;
     $('ask-title').textContent = (r.agent ? r.agent + '가 ' : '') + r.tool + ' 써도 돼?';
@@ -200,6 +211,7 @@ function drawAsk() {
   $('ask-who').textContent = (r.session || r.cwd) + (S.requests.length > 1 ? '  (1/' + S.requests.length + ')' : '');
   tickAsk();
 }
+let askTick = 0;
 function tickAsk() { const r = S.requests[0]; if (r) $('ask-left').textContent = Math.max(0, Math.round(r.left - (Date.now() - got) / 1000)) + '초 남음'; }
 async function decide(decision) {
   const id = askId; if (!id) return;
@@ -232,7 +244,7 @@ function showCal() {
   const on = calOn(); if ($('cal').hidden === !on) return;
   $('cal').hidden = !on; clearInterval(calTimer);
   if (!on) { calAt = ''; closeOne(); return; }
-  drawCal(); loadCal(); calTimer = setInterval(loadCal, 60000);
+  drawCal(); loadCal(); calTimer = setInterval(() => { if (!document.hidden) loadCal(); }, 180000);
 }
 async function loadCal(again) {
   const me = ++calAsk, at = calAt || calToday(), get = async (x, more) => {
@@ -265,7 +277,7 @@ function drawCal() {
   $('kind-month').setAttribute('aria-pressed', String(calKind === 'month')); $('kind-week').setAttribute('aria-pressed', String(calKind === 'week')); $('cal-now').disabled = t >= from && t < plus(from, n) && (calKind === 'week' || d.getMonth() === DAY(t).getMonth());
   $('cal-note').textContent = !cal ? '' : cal.error ? cal.error + (cal.at ? ', ' + ago(now - cal.at) + ' 전 내용이야' : '') : cal.at ? ago(Math.max(0, now - cal.at)) + ' 전에 읽음' + (cal.odd ? ', 못 읽은 반복 일정 ' + cal.odd + '개' : '') : '';
   $('cal-note').className = cal && cal.error ? 'bad' : '';
-  const same = JSON.stringify([calKind, from, n, t, days, cal && [cal.ready, !!cal.error, !!cal.at], Math.floor(now / 60)]); if (same === calDrawn && g.firstChild) return;
+  const same = JSON.stringify([calKind, from, n, t, days, cal && [cal.ready, !!cal.error, !!cal.at], Math.floor(now / 300)]); if (same === calDrawn && g.firstChild) return;
   calDrawn = same; g.textContent = ''; g.className = calKind + (days && n / 7 > 5 ? ' six' : '');
   if (!days) {
     g.className = 'empty'; g.append(el('p', 'cal-empty', cal && cal.ready === false ? 'PC에 캘린더 주소를 한 번 넣어줘. PC 터미널에서 python3 ~/ipad-deck/deck.py calendar 를 실행하면 돼.' : cal && cal.error ? '아직 못 읽었어. 조금 뒤에 다시 해볼게.' : '읽는 중이야.')); return;
@@ -278,7 +290,7 @@ function drawCal() {
 }
 function drawMonth(g, days, month) {
   const head = el('div', 'wd'); for (let i = 0; i < 7; i++) head.append(el('span', i === 0 ? 'sun' : i === 6 ? 'sat' : '', WD[i])); g.append(head);
-  const weeks = days.length / 7, L = weeks > 5 ? 3 : weeks > 4 ? 4 : 5;   // 한 칸에 보이는 줄 수
+  const weeks = days.length / 7, tall = g.clientHeight, L = tall ? Math.max(1, Math.min(5, Math.floor(((tall - 18 - 4 * weeks) / weeks - 24) / 17))) : weeks > 5 ? 3 : weeks > 4 ? 4 : 5;   // 한 칸에 보이는 줄 수. 화면 높이에 맞춤
   for (let w = 0; w < weeks; w++) {
     const row = days.slice(w * 7, w * 7 + 7), box = el('div', 'wk'), bars = new Map(), hidden = Array(7).fill(0), full = new Set(), lanes = [];
     row.forEach((d, i) => d.items.forEach(x => { const o = bars.get(x.id); if (o) o.n = i - o.i + 1; else bars.set(x.id, { x, i, n: 1 }); }));
@@ -313,7 +325,7 @@ $('cal-one').onclick = e => { if (e.target === $('cal-one')) closeOne(); };
 $('cal-prev').onclick = () => calGo(-1); $('cal-next').onclick = () => calGo(1); $('cal-now').onclick = () => calGo(0);
 $('kind-week').onclick = () => setCalKind('week'); $('kind-month').onclick = () => setCalKind('month');
 $('cal-alert').onclick = () => { askOpen = true; drawAsk(); }; $('cal-reload').onclick = () => { toast('다시 읽는 중'); loadCal(true); };
-$('cal-pc').onclick = async () => { let r; try { r = await call('/api/calendar', { open: true }); } catch (e) { r = {}; } toast(r.ok ? 'PC에서 열었어' : 'PC에 안 닿았어'); };
+$('cal-pc').onclick = async () => { let r; try { r = await call('/api/calendar', Object.assign({ open: true }, onPc())); } catch (e) { r = {}; } toast(r.ok ? (S.pc ? (S.pc.now === 'win' ? '윈도우' : '리눅스') + ' ' : '') + 'PC에서 열었어' : r.msg || 'PC에 안 닿았어'); };
 // 옆으로 밀어서 넘기기. 손가락을 조금 따라오다가, 충분히 밀었을 때만 넘어감
 let calDrag = null;
 $('cal-days').addEventListener('touchstart', e => { const p = e.touches[0]; calDrag = e.touches.length === 1 ? { x: p.clientX, y: p.clientY, side: null } : null; }, { passive: true });
@@ -328,16 +340,17 @@ for (const k of ['touchend', 'touchcancel']) $('cal-days').addEventListener(k, (
 });
 
 /* ---- 메일. 받은편지함 목록만 봄. 보내기, 지우기, 읽음 표시는 서버에 아예 없음 ---- */
-let mail = null, mailTimer = 0, mailNew = store.get('mail-all') !== '1', mailDrawn = '';
+let mail = null, mailV = -1, mailNew = store.get('mail-all') !== '1', mailDrawn = '';
 function mailOn() { return !memo && !calTemp && !!(S.pages[page] || {}).mail; }
 function showMail() {
   const on = mailOn(); if ($('mail').hidden === !on) return;
-  $('mail').hidden = !on; clearInterval(mailTimer);
+  $('mail').hidden = !on;
   if (!on) { mail = null; mailDrawn = ''; $('mail-list').textContent = ''; return; }   // 나가면 목록을 화면에서 지움
-  drawMail(); loadMail(); mailTimer = setInterval(loadMail, 15000);
+  drawMail(); loadMail();
 }
 async function loadMail() {
-  try { const m = unseal(await call('/api/mail', {})); if (!mailOn()) return; mail = m; mail.got = Date.now(); } catch (e) { mail = Object.assign({}, mail, { error: 'PC에 안 닿았어' }); }
+  mailV = S.mailv;   // 목록이 바뀌었을 때만 다시 받음
+  try { const m = unseal(await call('/api/mail', { seen: Date.now() - touched < 90000 })); if (!mailOn()) return; mail = m; } catch (e) { mail = Object.assign({}, mail, { error: 'PC에 안 닿았어' }); }
   drawMail();
 }
 function mailWhen(at) {
@@ -346,10 +359,10 @@ function mailWhen(at) {
 }
 function drawMail() {
   if ($('mail').hidden) return;
-  const m = mail, g = $('mail-list'), rows = ((m && m.rows) || []).filter(r => !mailNew || r.unread), late = m && m.ago > 200;
+  const m = mail, g = $('mail-list'), rows = ((m && m.rows) || []).filter(r => !mailNew || r.unread), late = m && S.unread == null;
   $('mail-title').textContent = '메일' + (m && m.rows ? ' 안 읽음 ' + m.unread : '');
   $('mail-new').setAttribute('aria-pressed', String(mailNew)); $('mail-all').setAttribute('aria-pressed', String(!mailNew));
-  $('mail-note').textContent = !m || !m.rows ? '' : m.error || (late ? '썬더버드가 꺼진 것 같아. ' + ago(m.ago) + ' 전 목록이야' : '보낸 사람과 제목만 보여줘'); $('mail-note').className = m && (m.error || late) ? 'bad' : '';
+  $('mail-note').textContent = !m || !m.rows ? '' : m.error || (late ? '썬더버드가 꺼진 것 같아. 마지막으로 받은 목록이야' : '보낸 사람과 제목만 보여줘'); $('mail-note').className = m && (m.error || late) ? 'bad' : '';
   const same = JSON.stringify([mailNew, rows, !!m, m && m.set, m && !m.rows && m.error, YMD(new Date())]); if (same === mailDrawn) return; mailDrawn = same; g.textContent = '';
   if (!m || !m.rows) { g.append(el('li', 'none', !m ? '읽는 중이야.' : m.error ? m.error : m.set ? '썬더버드가 켜지면 목록이 나와.' : 'PC에서 한 번 준비해줘. PC 터미널에서 python3 ~/ipad-deck/deck.py newmail 을 실행하면 돼.')); return; }
   for (const r of rows) { const li = el('li', (r.unread ? 'new' : '') + (r.star ? ' star' : '')); li.append(el('i'), el('b', '', r.from || '보낸 사람 없음'), el('span', '', r.subject || '제목 없음'), el('time', '', mailWhen(r.at))); g.append(li); }
@@ -357,7 +370,16 @@ function drawMail() {
 }
 $('mail-new').onclick = () => { mailNew = true; store.set('mail-all', '0'); drawMail(); }; $('mail-all').onclick = () => { mailNew = false; store.set('mail-all', '1'); drawMail(); };
 $('mail-alert').onclick = () => { askOpen = true; drawAsk(); };
-$('mail-pc').onclick = async () => { let r; try { r = await call('/api/mail', { open: true }); } catch (e) { r = {}; } toast(r.ok ? 'PC에서 열었어' : 'PC에 안 닿았어'); };
+$('mail-pc').onclick = async () => { let r; try { r = await call('/api/mail', Object.assign({ open: true }, onPc())); } catch (e) { r = {}; } toast(r.ok ? (S.pc ? (S.pc.now === 'win' ? '윈도우' : '리눅스') + ' ' : '') + 'PC에서 열었어' : r.msg || 'PC에 안 닿았어'); };
+
+// 새 메일 알림. 한 번만 위에 잠깐 띄움
+let newsId = '', newsTimer = 0;
+function drawNews() {
+  const n = S.news; if (!n || n.id === newsId) return; newsId = n.id; if (!S.pages.some(p => p.mail)) return;
+  let m; try { m = unseal(n); } catch (e) { return; }
+  const b = $('news'); put(b.children[1], m.from || '보낸 사람 없음'); put(b.children[2], (m.subject || '제목 없음') + (m.n > 1 ? ' 외 ' + (m.n - 1) + '통' : '')); b.hidden = false; clearTimeout(newsTimer); newsTimer = setTimeout(() => { b.hidden = true; }, 9000);
+}
+$('news').onclick = () => { $('news').hidden = true; const i = S.pages.findIndex(p => p.mail); if (i >= 0) goPage(i); };
 
 /* ---- 화면 켜두기. 웹 페이지는 아이패드의 자동 잠금 설정을 못 바꿔서, 켜둘 동안만 소리 없는 영상을 틀어 잠기지 않게 함.
    http라 Wake Lock을 못 쓰고, 영상은 소리 트랙이 있고 loop가 아니어야 iPadOS가 화면을 안 끔 ---- */
@@ -370,22 +392,24 @@ function awakeWant() { return AW.mode === 'auto' ? awayFor() < AW.off * 60 : AW.
 fetch('/awake.mp4').then(r => r.arrayBuffer()).then(b => {
   let s = ''; new Uint8Array(b).forEach(x => { s += String.fromCharCode(x); });
   film = document.createElement('video'); film.id = 'film'; film.setAttribute('playsinline', ''); film.title = '화면 켜두는 중'; film.src = 'data:video/mp4;base64,' + btoa(s);
-  film.addEventListener('timeupdate', () => { if (film.currentTime > 50) film.currentTime = 0; }); film.addEventListener('pause', () => { filmOk = false; }); document.body.append(film);
+  film.addEventListener('pause', () => { filmOk = false; }); document.body.append(film);
 }).catch(() => {});
 async function hold(byHand) {   // 처음 한 번은 손으로 누른 순간에만 틀 수 있음
   if (navigator.wakeLock) { if (!wakeLock) try { wakeLock = await navigator.wakeLock.request('screen'); wakeLock.addEventListener('release', () => { wakeLock = null; }); filmOk = true; return; } catch (e) { wakeLock = null; } else return; }
   if (!film || (filmOk && !film.paused)) return;
-  try { await film.play(); filmOk = true; } catch (e) { filmOk = false; if (byHand) drawAwake(); }
+  try { await film.play(); filmOk = true; } catch (e) { filmOk = false; }
+  drawAwake();
 }
 function letGo() { if (wakeLock) { wakeLock.release(); wakeLock = null; } if (film && !film.paused) film.pause(); filmOk = false; }
 function tickAwake() {
+  if (film && film.currentTime > 480) film.currentTime = 0;   // 10분짜리. 끝나기 전에 처음으로
   if (AW.mode === 'until' && Date.now() >= AW.until) { AW.mode = 'auto'; saveAwake(); }
   if (awakeWant()) { if (!document.hidden) hold(); } else letGo();
   drawAwake();
 }
 function drawAwake() {
-  const left = Math.ceil((AW.until - Date.now()) / 60000), on = awakeWant(), t = AW.mode === 'auto' ? '사람 있으면 켜둠' : AW.mode === 'until' ? '화면 켜둠, ' + (left > 59 ? Math.floor(left / 60) + '시간 ' : '') + left % 60 + '분 더' : AW.mode === 'always' ? '화면 계속 켜둠' : '화면 켜두기 꺼짐';
-  $('awake').textContent = on && !filmOk ? t + ' (한 번 눌러줘)' : t; $('awake').className = AW.mode === 'none' ? '' : on && filmOk ? 'on' : 'wait';
+  const left = Math.ceil((AW.until - Date.now()) / 60000), on = awakeWant(), t = AW.mode === 'auto' ? '사람 있으면 켜둠' : AW.mode === 'until' ? '켜둠 ' + (left > 59 ? Math.floor(left / 60) + '시간 ' : '') + left % 60 + '분 더' : AW.mode === 'always' ? '화면 계속 켜둠' : '화면 켜두기 꺼짐';
+  put($('awake'), on && !filmOk ? '화면을 한 번 눌러줘' : t); look($('awake'), AW.mode === 'none' ? '' : on && filmOk ? 'on' : 'wait');
 }
 function pick(id, list, now, fn) { const g = $(id); g.textContent = ''; for (const [v, t] of list) { const b = el('button', '', t); b.setAttribute('aria-pressed', String(v === now)); b.onclick = () => { fn(v); saveAwake(); tickAwake(); drawAwakeBox(); }; g.append(b); } }
 function drawAwakeBox() {
@@ -412,7 +436,7 @@ function note(msg, bad) { const n = $('memo-note'); clearTimeout(noteTimer); n.t
 function setMemo(on) { memo = on; if (on) calTemp = false; askOpen = false; store.set('deck-mode', on ? 'memo' : 'deck'); if (!on) box.blur(); drawMemo(); drawKeys(true); drawAsk(); }
 function setKind(on) { inkOn = on; erasing = false; store.set('memo-kind', on ? 'ink' : 'text'); if (on) box.blur(); drawMemo(); }
 function drawMemo() {
-  document.body.classList.toggle('memo', memo); $('memo').hidden = !memo;
+  $('memo').hidden = !memo;
   box.hidden = inkOn; ink.hidden = !inkOn; $('ink-undo').hidden = $('ink-erase').hidden = !inkOn;   // 손글씨일 때 글자칸을 숨겨야 글자 변환이 획을 안 뺏음
   $('kind-text').setAttribute('aria-pressed', String(!inkOn)); $('kind-ink').setAttribute('aria-pressed', String(inkOn)); $('ink-erase').setAttribute('aria-pressed', String(erasing));
   const empty = inkOn ? !strokes.length : !box.value.trim();
@@ -482,23 +506,26 @@ $('memo-clear').onclick = () => {
   if (inkOn) { strokes = []; redraw(); keepInk(); } else { box.value = ''; store.set('memo-draft', ''); drawMemo(); }
 };
 $('memo-save').onclick = saveMemo;
-$('memo-open').onclick = async () => { try { const r = await call('/api/memo_open', {}); note(r.msg, !r.ok); } catch (e) { note('PC에 안 닿았어', true); } };
-window.addEventListener('resize', () => { if (memo && inkOn) sizeInk(); });
+$('memo-open').onclick = async () => { try { const r = await call('/api/memo_open', onPc()); note(r.msg, !r.ok); } catch (e) { note('PC에 안 닿았어', true); } };
+window.addEventListener('resize', () => { if (memo && inkOn) sizeInk(); calDrawn = ''; drawCal(); });
 
 /* ---- 연결 키 입력 ---- */
 $('pair-form').onsubmit = e => { e.preventDefault(); key = clean($('pair-key').value); store.set('deck-key', key); $('pair').hidden = true; if (document.activeElement) document.activeElement.blur(); S.v = -1; poll(); };
 
 /* ---- 돌리기 ---- */
 let turn = 0, abort = null;
-function draw(force) { drawSide(); drawKeys(force); drawAsk(); }
+function draw(force) { drawKeys(force); drawTop(); drawAsk(); drawNews(); if (mailOn() && S.mailv !== mailV) loadMail(); else drawMail(); }
 async function poll() {
   const me = ++turn; let fails = 0; if (abort) abort.abort();
   while (me === turn) {
     if (!key) { $('pair').hidden = false; return; }
-    abort = new AbortController(); const stop = setTimeout(() => abort.abort(), 30000);
+    if (document.hidden) return;   // 화면이 꺼지면 쉬고, 켜지면 다시 시작
+    abort = new AbortController(); const stop = setTimeout(() => abort.abort(), 55000);
     try {
-      const s = await call('/api/state', { v: S.v }, true, abort.signal); if (me !== turn) return;
-      const lost = fails > 1; fails = 0; S = s; got = Date.now();
+      const s = await call('/api/state', { v: S.v, short: true }, true, abort.signal); if (me !== turn) return;
+      const lost = fails > 1; fails = 0;
+      if (s.same) { S.away = s.away == null ? null : s.away - (Date.now() - got) / 1000; if (lost || $('toast').classList.contains('stay')) toast('연결됐어'); continue; }
+      S = s; got = Date.now();
       if (!build) build = s.build; else if (s.build && s.build !== build && penId === null && !saving) { location.reload(); return; }   // PC 쪽 화면 파일이 새로 바뀜. 쓰던 메모는 저장돼 있어서 그대로 돌아옴
       draw();
       if (s.error) toast('설정 오류: ' + s.error, true); else if (lost || $('toast').classList.contains('stay')) toast('연결됐어');
@@ -511,10 +538,11 @@ async function poll() {
     } finally { clearTimeout(stop); }
   }
 }
-document.addEventListener('visibilitychange', () => { if (!document.hidden) poll(); });
+document.addEventListener('visibilitychange', () => { if (document.hidden) { turn++; if (abort) abort.abort(); } else { drawClock(); drawTop(); poll(); } });
 for (const e of ['gesturestart', 'contextmenu', 'dblclick']) document.addEventListener(e, x => { if (x.target !== box) x.preventDefault(); });
-document.addEventListener('touchmove', e => { if (!e.target.closest('#sessions, #ask-body, #memo-text, #cal ul, #mail-list')) e.preventDefault(); }, { passive: false });
-setInterval(() => { drawClock(); drawSide(); tickAsk(); tickAwake(); }, 1000);
-drawClock(); drawAwake(); drawMemo();
+document.addEventListener('touchmove', e => { if (!e.target.closest('#ask-body, #memo-text, #cal ul, #mail-list')) e.preventDefault(); }, { passive: false });
+// 시계가 넘어갈 때와 20초마다만 돎. 바뀐 글자만 고침
+function tick() { if (!document.hidden) { drawClock(); drawTop(); tickAwake(); } setTimeout(tick, Math.min(20000, 60050 - Date.now() % 60000)); }
+tick(); drawMemo();
 fetch('/icons.json').then(r => r.json()).then(j => { icons = j; $('cal-prev').replaceChildren(icon('arrow-left')); $('cal-next').replaceChildren(icon('arrow-right')); drawKeys(true); }).catch(() => {});
 poll();

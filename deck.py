@@ -11,6 +11,7 @@
   python3 deck.py docker ROS 컨테이너 [사용자]   이 PC의 도커 안 세션도 보여주기
   python3 deck.py machines   등록한 컴퓨터가 읽히는지 한 번에 보기
   python3 deck.py newmail    아래 탭에 메일 쪽 넣고, 썬더버드에 넣을 파일 만들기
+  python3 deck.py windows    윈도우 PC를 붙일 때 넣을 연결 코드 보기 (끝에 off를 붙이면 끊음)
   python3 deck.py calendar   캘린더의 비공개 주소 넣기 (이 PC에만 저장, 화면에 안 보임)
   python3 deck.py usage      아이패드에 나올 Claude 사용량 보기
   python3 deck.py newkey     연결 키 새로 만들기 (전에 연결한 기기는 끊김)
@@ -20,6 +21,7 @@
   - 모든 요청에 연결 키로 만든 서명이 있어야 한다. 키 자체는 네트워크로 나가지 않는다.
   - config.json의 allow에 적힌 네트워크에서 온 접속만 받는다.
   - 메모는 memo_dir 안에만 저장하고, 파일 이름은 서버가 정한다. 있는 메모를 지우거나 덮어쓰지 않는다.
+  - 윈도우 PC에는 정해진 일(주소, 창, 시작 메뉴의 프로그램, 단축키, 소리, 잠금, 세션)만 시키고, 오가는 글은 따로 만든 연결 코드로 서명하고 암호화한다.
   - 캘린더는 읽기만 한다. 제목, 시간, 장소만 아이패드로 보내고 설명은 버린다.
 """
 import base64
@@ -47,6 +49,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import claude_jump
 import lab_calendar
 import other_pc
+import windows_pc
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 WEB = os.path.join(HERE, 'web')
@@ -97,14 +100,25 @@ def peek_secret(name):
         return ''
 
 
-def seal(key, data):
+def seal(key, data, way='mail'):
     """메일 목록은 연결 키로 암호화해서 보냄. http라 같은 네트워크에서 그냥 엿보는 걸 막으려고.
     HMAC-SHA256으로 만든 열쇠 줄기와 XOR하고, 끝에 확인표를 붙임. nonce는 매번 새로 뽑음."""
-    ek, mk = (hmac.new(key.encode(), b'ipad-deck ' + w, hashlib.sha256).hexdigest().encode() for w in (b'mail-enc', b'mail-mac'))
+    ek, mk = (hmac.new(key.encode(), b'ipad-deck ' + w, hashlib.sha256).hexdigest().encode() for w in ((way + '-enc').encode(), (way + '-mac').encode()))
     n = secrets.token_hex(16)
     pad = b''.join(hmac.new(ek, ('%s:%d' % (n, i)).encode(), hashlib.sha256).digest() for i in range(len(data) // 32 + 1))
     box = bytes(a ^ b for a, b in zip(data, pad)).hex()
     return {'n': n, 'box': box, 'tag': hmac.new(mk, (n + ':' + box).encode(), hashlib.sha256).hexdigest()}
+
+
+def unseal(key, d, way):
+    """seal을 거꾸로. 확인표가 안 맞으면 ValueError."""
+    ek, mk = (hmac.new(key.encode(), b'ipad-deck ' + w, hashlib.sha256).hexdigest().encode() for w in ((way + '-enc').encode(), (way + '-mac').encode()))
+    n, box = str(d['n']), str(d['box'])
+    if not hmac.compare_digest(hmac.new(mk, (n + ':' + box).encode(), hashlib.sha256).hexdigest().encode(), str(d['tag']).encode()):
+        raise ValueError('tag')
+    data = bytes.fromhex(box)
+    pad = b''.join(hmac.new(ek, ('%s:%d' % (n, i)).encode(), hashlib.sha256).digest() for i in range(len(data) // 32 + 1))
+    return bytes(a ^ b for a, b in zip(data, pad))
 
 
 def write_secret(name, value):
@@ -211,6 +225,8 @@ def load_config(path=CONF):
                 raise ConfigError('%s: focus는 ["창 제목 일부", "https://..."] 이어야 함' % where)
             if k == 'claude' and v not in CLAUDE_DO:
                 raise ConfigError('%s: claude는 %s 중 하나여야 함' % (where, ', '.join(CLAUDE_DO)))
+            if 'win' in b and windows_pc.bad(b['win']):
+                raise ConfigError('%s: win은 {"app": "시작 메뉴 이름"}, {"keys": "ctrl+c"}, {"url": "https://..."}, {"focus": ["창 제목 일부", "https://..."]} 중 하나나 false여야 함' % where)
             if k == 'show' and v != 'calendar':
                 raise ConfigError('%s: show는 "calendar"만 있음' % where)
             n += 1
@@ -262,18 +278,33 @@ def spawn(argv):
 
 
 def run_wait(argv, timeout=5):
-    return subprocess.run(argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-                          stderr=subprocess.PIPE, timeout=timeout)
+    claude_jump.ours(argv)
+    try:
+        return subprocess.run(argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                              stderr=subprocess.PIPE, timeout=timeout)
+    finally:
+        claude_jump.ours(argv, True)
 
 
-def press(b):
-    """config의 버튼 하나 실행. (성공, 보여줄 말)"""
-    miss = missing_program(b)
+def open_page(url, on):
+    """고른 PC의 브라우저에서 열기."""
+    if on == 'win':
+        return HUB.win.ask({'do': 'url', 'url': url})
+    spawn(['xdg-open', url])
+    return True, ''
+
+
+def press(b, on='here'):
+    """config의 버튼 하나를 고른 PC에서 실행. (성공, 보여줄 말)"""
+    if on == 'win' and 'claude' not in b:
+        cmd, why = windows_pc.act(b) if 'show' not in b else ({'do': 'url', 'url': CAL_WEB}, '')
+        return HUB.win.ask(cmd) if cmd else (False, why or '아이패드에서 여는 버튼')
+    miss = missing_program(b) if on == 'here' else None
     if miss:
         return False, miss + ' 설치 필요'
     try:
         if 'claude' in b:
-            return HUB.claude_button(b['claude'])
+            return HUB.claude_button(b['claude'], on)
         if 'url' in b or 'show' in b:   # 캘린더는 아이패드에 뜨고, 그 안의 'PC에서 열기'가 여기로 옴
             spawn(['xdg-open', b.get('url', CAL_WEB)])
         elif 'focus' in b:
@@ -467,9 +498,13 @@ class Hub:
         self.sel = None          # 마지막으로 연 세션
         self.usage = None
         self.far = {}            # 다른 컴퓨터마다 연결 상태
+        self.touched = 0.0       # 사람이 이 PC를 마지막으로 만진 때
         self.here = 0.0          # 사람이 마지막으로 PC를 만지거나 Claude한테 말한 때
         self.mail = {}           # 썬더버드가 보내 준 메일 목록. 메모리에만 두고 파일이나 기록에 안 씀
         self.opened = read_opened()   # 링크로 넣은 세션을 마지막으로 연 때
+        self.mail_v, self.mail_known, self.mail_shown = 0, set(), set()   # 목록이 바뀐 횟수, 받은 적 있는 메일, 아이패드에서 본 메일
+        self.news, self.mail_late = None, True
+        self.stats_at = 0.0
         self.app_mark, self.saved_links = None, None
         self.parked = {}         # 연결이 끊긴 동안 맡아 둔 세션 상태. 다시 붙으면 이어서 씀
         self.cal, self.cal_text, self.cal_next, self.cal_made = {'ready': None}, None, 0.0, {}
@@ -481,6 +516,11 @@ class Hub:
         self.used = {}
         self.talking = None      # 앱에 말하는 중이면 (누르고 있는 키, 저절로 뗄 때)
         self.talk_lock = threading.Lock()
+        self.win = windows_pc.Peer()   # 같이 붙어 있는 윈도우 PC
+        self.paired = bool(peek_secret('win.key'))
+        m = peek_secret('pc_mode')
+        self.pc_mode = m if m in ('here', 'win', 'auto') else 'auto'
+        self.pc_auto, self.pc_was = 'here', None
 
     def bump(self):
         self.version += 1
@@ -489,6 +529,27 @@ class Hub:
     # 아이패드가 지금 보고 있는지
     def watching(self):
         return self.polling > 0 or time.time() - self.last_poll < 6
+
+    def on(self):
+        """지금 버튼이 눌릴 PC. here는 이 리눅스, win은 윈도우."""
+        return 'here' if not self.paired else self.pc_auto if self.pc_mode == 'auto' else self.pc_mode
+
+    def who(self, mine=None):
+        """자동일 때는 마지막으로 사람이 만진 PC로. 1초 안쪽 차이는 무시해서 왔다 갔다 하지 않음."""
+        with self.cv:
+            up = self.win.alive()
+            if mine:
+                self.touched = max(self.touched, mine)
+            if not up:
+                self.pc_auto = 'here'
+            elif self.win.touched > self.touched + 1:
+                self.pc_auto = 'win'
+            elif self.touched > self.win.touched + 1:
+                self.pc_auto = 'here'
+            now = (self.paired, self.on(), up, self.win.locked and up, self.win.name)
+            if now != self.pc_was:
+                self.pc_was = now
+                self.bump()
 
     def reload_config(self, force=False):
         try:
@@ -525,7 +586,7 @@ class Hub:
         if s is None:
             s = self.sessions[sid] = {'id': sid, 'name': '', 'state': 'idle', 'detail': '', 'since': time.time(),
                                       'seen': 0.0, 'pid': None, 'at': 0.0, 'born': time.time(), 'remote': None, 'fixed': False, 'choices': None,
-                                      'typed': 0.0, 'raw': '', 'also': [], 'apped': None, 'host': ''}
+                                      'typed': 0.0, 'raw': '', 'also': [], 'apped': None, 'host': '', 'local': None}
         cwd = str(d.get('cwd') or '')
         title = str(d.get('session_title') or '')
         if title and not s['fixed']:
@@ -551,7 +612,7 @@ class Hub:
                 if not old and r['id'] in self.parked:
                     self.sessions[r['id']] = self.parked.pop(r['id'])
                 s = self.session({'session_id': r['id']})
-                s.update(host=host, name=visible(r['name']), typed=r['typed'], remote=r['remote'] or s['remote'], fixed=True)
+                s.update(host=host, name=visible(r['name']), typed=r['typed'], remote=r['remote'] or s['remote'], local=r.get('local'), fixed=True)
                 st = r['status']
                 if st == 'waiting' and s['state'] != 'ask':
                     self.set_state(s, 'ask', '앱에서 답해줘')
@@ -724,6 +785,11 @@ class Hub:
             rid = front[5:]
             if time.time() - self.opened.get(rid, [0])[0] > 60:
                 found[rid] = time.time() - idle
+        w = self.win
+        if w.alive() and w.app and time.time() - w.touched < 10:
+            f = claude_jump.named(w.app, every) or ''
+            if f.startswith('link:') and time.time() - self.opened.get(f[5:], [0])[0] > 60:
+                found[f[5:]] = w.touched
         self.note_opened(found)
 
     def look(self):
@@ -743,28 +809,34 @@ class Hub:
                 saw.add(s['id'])
         idle = claude_jump.idle_seconds()
         front = claude_jump.app_showing(every) or claude_jump.looking_at([s for s in fresh if not s['host']]) if idle is not None else None
+        w = self.win
+        there = claude_jump.named(w.app, every) if w.alive() and w.app else None   # 윈도우의 클로드 앱에서 본 것
         with self.cv:
             for f in fresh:
                 s = self.sessions.get(f['id'])
                 if not s or s['since'] != f['since']:
                     continue
                 s['apped'] = f['apped']
-                if f['id'] in saw or (f['id'] == front and time.time() - s['since'] > idle + 1):
+                if f['id'] in saw or (f['id'] == front and time.time() - s['since'] > idle + 1) or (f['id'] == there and w.touched > s['since'] + 1):
                     self.seen(s)
 
-    def talk(self):
+    def talk(self, on='here'):
         """클로드 앱이 맨 앞이면 받아쓰기 키를 누르고 있음. 다시 누르면 뗌. 앱이 앞에 없으면 None."""
         with self.talk_lock:
             if self.talking:
                 self.hush()
                 return True, '받아쓰기 끝. 글자가 곧 들어가'
-            if not claude_jump.app_in_front():
-                return None
             key = (self.config or {}).get('app_talk_key', '105')
-            if not claude_jump.hold(key, True):
+            if on == 'win':
+                ok, msg = self.win.ask({'do': 'talk', 'down': True, 'key': windows_pc.talk_key(key)})
+                if not ok:
+                    return ok, msg
+            elif not claude_jump.app_in_front():
+                return None
+            elif not claude_jump.hold(key, True):
                 return False, '받아쓰기 키를 못 눌렀어'
             with self.cv:
-                self.talking = (key, time.time() + 115)   # 앱은 2분이면 스스로 멈춤
+                self.talking = (key, time.time() + 115, on)   # 앱은 2분이면 스스로 멈춤
                 self.bump()
         threading.Thread(target=self.hush_later, daemon=True).start()
         return True, '말해줘. 끝나면 한 번 더 눌러'
@@ -773,7 +845,9 @@ class Hub:
         with self.cv:
             t, self.talking = self.talking, None
             self.bump()
-        if t and not claude_jump.hold(t[0], False):
+        if t and t[2] == 'win':
+            self.win.tell({'do': 'talk', 'down': False})
+        elif t and not claude_jump.hold(t[0], False):
             claude_jump.hold(t[0], False)
 
     def hush_later(self):
@@ -819,9 +893,10 @@ class Hub:
 
     def feel(self):
         """사람이 있는지. 키보드나 마우스를 쓴 지 몇 초인지와 Claude한테 말한 때만 봄. 무슨 키를 눌렀는지는 안 봄."""
-        idle, now = claude_jump.idle_seconds(), time.time()
+        mine, now = claude_jump.touched(), time.time()
+        self.who(mine)
         with self.cv:
-            last = max([now - idle if idle is not None else 0.0] + [s['typed'] for s in self.mine().values()])
+            last = max([mine or 0.0, self.win.touched] + [s['typed'] for s in self.mine().values()])
             back = last - self.here > 20 and now - last < 10   # 한동안 없다가 돌아옴. 아이패드가 바로 알게
             self.here = max(self.here, min(last, now))
             if back:
@@ -836,14 +911,58 @@ class Hub:
                              'at': int(r['at']), 'unread': bool(r.get('unread')), 'star': bool(r.get('star'))})
         rows.sort(key=lambda r: -r['at'])
         with self.cv:
-            old = self.mail_unread()
+            old, now = (self.mail_unread(), self.mail.get('rows'), self.mail.get('error')), time.time()
+            gap = now - self.mail.get('seen', 0) > 200   # 썬더버드를 막 켰음. 밀린 메일을 한꺼번에 알리지 않음
+            if rows and not d.get('error'):
+                self.new_mail_in(rows, gap, now)
             if d.get('error'):
                 self.mail = dict(self.mail, error=visible(str(d['error']))[:80], seen=time.time())
             else:
                 n = d.get('unread')
                 self.mail = {'rows': rows, 'unread': n if type(n) is int and n >= 0 else sum(r['unread'] for r in rows), 'boxes': d.get('boxes'), 'seen': time.time(), 'error': ''}
-            if self.mail_unread() != old:
+            if (self.mail_unread(), self.mail.get('rows'), self.mail.get('error')) != old:
+                self.mail_v += 1
                 self.bump()
+
+    @staticmethod
+    def mail_id(r):
+        return hashlib.sha256(('%d %s %s' % (r['at'], r['from'], r['subject'])).encode()).hexdigest()[:20]
+
+    def new_mail_in(self, rows, gap, now):
+        """새로 온 것을 골라 알림 하나로. 보낸 사람과 제목은 목록처럼 암호화해서 보냄."""
+        if not self.mail_known:   # 서버를 켜고 처음 받은 목록. 전에 아이패드에서 본 때까지는 본 것으로
+            try:
+                look = float(peek_secret('mail_look'))
+            except ValueError:
+                look = now
+                write_secret('mail_look', '%d' % now)
+            self.mail_shown = {self.mail_id(r) for r in rows if r['at'] <= look}
+        fresh = [r for r in rows if r['unread'] and self.mail_id(r) not in self.mail_known and now - r['at'] < 900]
+        if self.mail_known and not gap and fresh:
+            box = seal(deck_key(), json.dumps({'from': fresh[0]['from'], 'subject': fresh[0]['subject'], 'n': len(fresh)}, ensure_ascii=False).encode())
+            self.news = dict(box, id=secrets.token_hex(6), until=now + 45)
+        self.mail_known |= {self.mail_id(r) for r in rows}
+
+    def mail_fresh(self):
+        """아이패드에서 아직 목록으로 안 본, 안 읽은 메일 수."""
+        return sum(1 for r in self.mail.get('rows') or [] if r['unread'] and self.mail_id(r) not in self.mail_shown) if self.mail_unread() else 0
+
+    def mail_looked(self):
+        """사람이 아이패드에서 목록을 봄. 메일의 읽음 표시는 안 건드리고 탭 색만 바뀜."""
+        with self.cv:
+            if self.mail_fresh():
+                self.mail_shown = {self.mail_id(r) for r in self.mail.get('rows') or []}
+                write_secret('mail_look', '%d' % time.time())
+                self.bump()
+
+    def stats_moved(self, old, new):
+        """CPU 같은 숫자는 눈에 띄게 바뀌었거나 30초가 지났을 때만 새로 보냄. 매번 보내면 아이패드가 쉬지 못함."""
+        if old == new or self.here and time.time() - self.here > 600:
+            return False
+        if set(old) == set(new) and all(abs(old[k] - new[k]) < 10 for k in new) and time.time() - self.stats_at < 30:
+            return False
+        self.stats_at = time.time()
+        return True
 
     def mail_unread(self):
         """안 읽은 메일 수. 썬더버드 소식이 끊겼으면 None."""
@@ -868,7 +987,18 @@ class Hub:
         with self.cv:
             self.cal, self.cal_text, self.cal_made = new, evs if url else None, {}
 
-    def jump(self, sid):
+    def jump_win(self, s, c):
+        """세션을 윈도우의 클로드 앱에서 엶. 앱이 안 열면 윈도우의 브라우저로."""
+        links, rid = dict(claude_jump.LINKS, **(c.get('app_links') or {})), s.get('remote')
+        web = claude_jump.WEB.replace('{id}', rid) if rid else ''
+        own = s.get('local') if s.get('host') == self.win.name else None
+        if not rid and not own:
+            return False, '%s에서 이 세션의 리모트를 켜야 윈도우에서 열 수 있어' % (s.get('host') or '리눅스 PC') if not s.get('closed') else '닫힌 세션은 리눅스에서 열어줘'
+        if c.get('session_open') == 'web' and web:
+            return self.win.ask({'do': 'url', 'url': web})
+        return self.win.ask({'do': 'session', 'link': links['local'].replace('{id}', own) if own else links['remote'].replace('{id}', rid), 'web': web})
+
+    def jump(self, sid, on='here'):
         with self.cv:
             s = self.sessions.get(sid) or self.closed.get(sid)
             s = dict(s) if s else None
@@ -878,7 +1008,7 @@ class Hub:
         if not self.jump_lock.acquire(timeout=6):
             return False, '앞에 누른 걸 여는 중이야'
         try:
-            ok, msg = claude_jump.go(s, c.get('session_open', 'app'), c.get('app_links'))
+            ok, msg = self.jump_win(s, c) if on == 'win' else claude_jump.go(s, c.get('session_open', 'app'), c.get('app_links'))
         finally:
             self.jump_lock.release()
         if ok and sid.startswith('link:'):
@@ -891,7 +1021,7 @@ class Hub:
                 self.bump()
         return ok, msg
 
-    def claude_button(self, what):
+    def claude_button(self, what, on='here'):
         if what == 'next':
             with self.cv:
                 w = [(s['since'], k) for k, s in self.mine().items() if s['state'] == 'ask' or self.pending_for(k)]
@@ -900,7 +1030,7 @@ class Hub:
                 if not ids:
                     return False, '지금 답을 기다리는 세션이 없어'
                 sid = ids[(ids.index(self.sel) + 1) % len(ids)] if self.sel in ids else ids[0]
-            return self.jump(sid)
+            return self.jump(sid, on)
         if what.startswith('answer'):
             with self.cv:
                 sid, why = self.target()
@@ -920,7 +1050,7 @@ class Hub:
                     self.bump()
             return ok, s['name'] + '에 %s번으로 답했어' % what[-1] if ok else msg
         if what == 'talk':
-            r = self.talk()
+            r = self.talk(on)
             if r:
                 return r
         with self.cv:
@@ -1098,7 +1228,7 @@ class Hub:
                 self.bump()
 
     def snapshot(self):
-        now = time.time()
+        now, on = time.time(), self.on()
         here = (self.config or {}).get('pc_name', '')
         ses = []
         for s in self.mine().values():
@@ -1136,13 +1266,18 @@ class Hub:
                     o['answer'] = int(b['claude'][-1])
                 if b.get('claude') == 'talk' and self.talking:
                     o['live'] = '듣는 중'
-                if (pi, bi) in self.missing:
+                if on == 'win' and not {'claude', 'view', 'show'} & set(b):
+                    if not windows_pc.act(b)[0]:
+                        o['no'] = '윈도우에서 안 됨'
+                elif on == 'here' and (pi, bi) in self.missing:
                     o['missing'] = self.missing[(pi, bi)]
                 bs.append(o)
-            pages.append({'name': p.get('name', str(pi + 1)), 'buttons': bs, 'sessions': p.get('sessions', 0), 'first': first, 'calendar': bool(p.get('calendar')), 'mail': bool(p.get('mail'))})
+            pages.append({'name': p.get('name', str(pi + 1)), 'buttons': bs, 'sessions': p.get('sessions', 0), 'first': first, 'calendar': bool(p.get('calendar')), 'mail': bool(p.get('mail')), 'icon': str(p.get('icon') or '')})
             first += p.get('sessions', 0)
-        return {'v': self.version, 'now': now, 'sessions': ses, 'slots': slots, 'answer': ans, 'requests': req, 'pages': pages,
-                'stats': self.stats, 'usage': self.usage or {}, 'unread': self.mail_unread(), 'away': round(now - self.here) if self.here else None, 'error': self.config_error, 'build': self.build}
+        news = {k: v for k, v in self.news.items() if k != 'until'} if self.news and self.news['until'] > now else None
+        return {'v': self.version, 'now': now, 'fresh': self.mail_fresh(), 'mailv': self.mail_v, 'news': news, 'sessions': ses, 'slots': slots, 'answer': ans, 'requests': req, 'pages': pages,
+                'pc': {'mode': self.pc_mode, 'now': on, 'up': self.win.alive(), 'locked': self.win.locked, 'here': here, 'win': self.win.name} if self.paired else None,
+                'stats': self.win.stats if on == 'win' and self.win.alive() else self.stats, 'usage': self.usage or {}, 'unread': self.mail_unread(), 'away': round(now - self.here) if self.here else None, 'error': self.config_error, 'build': self.build}
 
 
 HUB = Hub()
@@ -1276,6 +1411,25 @@ def calendar_loop():
         time.sleep(1)
 
 
+def feel_loop():
+    """어느 PC를 만지고 있는지. 윈도우가 붙어 있으면 자주 봐서 바로 넘어가게."""
+    while True:
+        try:
+            HUB.paired = bool(peek_secret('win.key'))
+            if HUB.watching():
+                HUB.feel()
+            late = HUB.mail_unread() is None
+            if late != HUB.mail_late:   # 썬더버드 소식이 끊기거나 다시 옴
+                with HUB.cv:
+                    HUB.mail_late = late
+                    HUB.bump()
+            if HUB.win.seen and not HUB.win.alive() and (HUB.far.get(HUB.win.name) or {}).get('ok'):
+                HUB.far_lost(HUB.win.name, '윈도우가 끊김')
+        except Exception as e:
+            log('사람 있는지 보기 오류:', type(e).__name__)
+        time.sleep(0.5 if HUB.win.alive() else 2)
+
+
 def background():
     last = None
     n = 0
@@ -1283,8 +1437,6 @@ def background():
         try:
             HUB.reload_config()
             HUB.prune()
-            if HUB.watching():
-                HUB.feel()
             if HUB.watching() and n % 2 == 1:
                 HUB.poll_sessions()
                 HUB.place()
@@ -1302,7 +1454,9 @@ def background():
                 st['ram'] = round(100 * (1 - mi['MemAvailable'] / mi['MemTotal']))
                 st.update(gpu_stats() or {})
                 with HUB.cv:
-                    if st != HUB.stats:
+                    if HUB.on() == 'win' and HUB.win.alive():
+                        HUB.stats = st   # 지금은 윈도우 것을 보여주는 중
+                    elif HUB.stats_moved(HUB.stats, st):
                         HUB.stats = st
                         HUB.bump()
         except Exception as e:  # 상태 표시가 서버를 죽이면 안 됨
@@ -1405,7 +1559,9 @@ class Handler(BaseHTTPRequestHandler):
             return self.hook(body)
         h = self.headers
         ts, nonce, sig = h.get('X-Deck-Time', ''), h.get('X-Deck-Nonce', ''), h.get('X-Deck-Sig', '')
-        good = hmac.compare_digest(sign(self.server.deck_key, self.path, ts, nonce, body).encode(), sig.encode('utf-8', 'replace'))
+        pc = self.path.startswith('/pc/')
+        k = self.server.deck_key if not pc else peek_secret('win.key') or secrets.token_hex(16)   # 윈도우용 코드로는 아이패드 일을 못 하고, 거꾸로도 못 함
+        good = hmac.compare_digest(sign(k, self.path, ts, nonce, body).encode(), sig.encode('utf-8', 'replace'))
         if not good:
             time.sleep(0.3)
             return self.send(401, {'error': 'key', 'now': time.time()})
@@ -1420,14 +1576,29 @@ class Handler(BaseHTTPRequestHandler):
         try:
             d = json.loads(body or b'{}')
             assert isinstance(d, dict)
-        except (ValueError, AssertionError):
+            if pc:
+                d = json.loads(unseal(k, d, 'pc-up'))
+                assert isinstance(d, dict)
+        except (ValueError, AssertionError, KeyError):
             return self.send(400, {'error': 'json'})
+        if pc:
+            return self.send(200, seal(k, json.dumps(dict(self.pc(d), re=nonce), ensure_ascii=False).encode(), 'pc-down'))
+        on = d.get('pc') if HUB.paired and d.get('pc') in ('here', 'win') else HUB.on()   # 아이패드에 보이던 PC로. 누르는 순간 바뀌어도 엉뚱한 데로 안 감
+        if self.path == '/api/pc':
+            m = d.get('mode')
+            if m in ('here', 'win', 'auto'):
+                with HUB.cv:
+                    HUB.pc_mode = m
+                    HUB.bump()
+                write_secret('pc_mode', m)
+                log('PC 고르기:', m)
+            return self.send(200, {'ok': m == HUB.pc_mode})
         if self.path == '/api/state':
             return self.api_state(d)
         if self.path == '/api/press':
-            return self.api_press(d)
+            return self.api_press(d, on)
         if self.path == '/api/jump':
-            ok, msg = HUB.jump(str(d.get('id') or '')[:80])
+            ok, msg = HUB.jump(str(d.get('id') or '')[:80], on)
             log('세션 열기:', 'OK' if ok else '실패', msg)
             return self.send(200, {'ok': ok, 'msg': msg})
         if self.path == '/api/decide':
@@ -1439,15 +1610,17 @@ class Handler(BaseHTTPRequestHandler):
             if d.get('again') and time.time() - HUB.cal.get('at', 0) > 20:
                 HUB.cal_next = 0.0
             if d.get('open'):
-                spawn(['xdg-open', CAL_WEB])
-                return self.send(200, {'ok': True})
+                ok, msg = open_page(CAL_WEB, on)
+                return self.send(200, {'ok': ok, 'msg': msg})
             return self.send(200, HUB.calendar_days(d.get('from'), d.get('days', 7)))
         if self.path == '/api/mail':
             if d.get('open'):
-                spawn(['xdg-open', MAIL_WEB])
-                return self.send(200, {'ok': True})
+                ok, msg = open_page(MAIL_WEB, on)
+                return self.send(200, {'ok': ok, 'msg': msg})
             with HUB.cv:
-                m = dict(HUB.mail)
+                m = dict(HUB.mail, v=HUB.mail_v)
+            if d.get('seen'):
+                HUB.mail_looked()
             m['ago'] = round(time.time() - m['seen']) if m.get('seen') else None
             m['set'] = os.path.exists(os.path.join(STATE_DIR, 'mail.key'))
             m.pop('seen', None)
@@ -1456,8 +1629,40 @@ class Handler(BaseHTTPRequestHandler):
             return self.api_memo(d)
         if self.path == '/api/memo_open':
             ok, msg = open_memo(expand(HUB.config['memo_dir']))
+            if ok and on == 'win':
+                msg = '메모는 리눅스 PC에 있어서 거기서 열었어'
             return self.send(200, {'ok': ok, 'msg': msg})
         self.send(404, {'error': 'not found'})
+
+    def pc(self, d):
+        """윈도우 PC가 하는 말. 받은 것은 상태로만 쓰고, 여기서 실행하는 것은 없음."""
+        w = HUB.win
+        if self.path == '/pc/wait':
+            return {'cmd': w.take(self.gone)}
+        if self.path == '/pc/done':
+            w.finish(d)
+            return {}
+        if self.path == '/pc/here':
+            was = w.name
+            if w.hear(d, {str(m['name']).strip() for m in (HUB.config or {}).get('machines', [])}):
+                log('윈도우 PC 붙음:', w.name)
+                HUB.paired = True
+            if was != w.name and was in HUB.far:
+                HUB.far_lost(was, '이름이 바뀜')
+            HUB.who()
+        if self.path == '/pc/rows':
+            st = {k: round(v) for k, v in (d.get('stats') or {}).items() if k in ('cpu', 'ram', 'gpu', 'temp') and number(v)}
+            with HUB.cv:
+                if HUB.on() != 'win':
+                    w.stats = st
+                elif HUB.stats_moved(w.stats, st):
+                    w.stats = st
+                    HUB.bump()
+            try:
+                HUB.far_rows(w.name, other_pc.clean(dict(d, now=time.time())))
+            except (ValueError, TypeError, KeyError, AttributeError):
+                pass
+        return {'look': HUB.watching(), 'mine': HUB.pc_auto == 'win'}
 
     def api_memo(self, d):
         try:
@@ -1477,7 +1682,7 @@ class Handler(BaseHTTPRequestHandler):
 
     def api_state(self, d):
         have = d.get('v')
-        end = time.time() + 20
+        end = time.time() + 40
         with HUB.cv:
             HUB.polling += 1
             HUB.last_poll = time.time()
@@ -1487,13 +1692,16 @@ class Handler(BaseHTTPRequestHandler):
                     if self.gone():
                         self.close_connection = True
                         return
-                snap = HUB.snapshot()
+                if HUB.version == have and d.get('short'):   # 바뀐 게 없으면 짧게
+                    snap = {'same': True, 'v': have, 'now': time.time(), 'away': round(time.time() - HUB.here) if HUB.here else None}
+                else:
+                    snap = HUB.snapshot()
             finally:
                 HUB.polling -= 1
             HUB.last_poll = time.time()
         self.send(200, snap)
 
-    def api_press(self, d):
+    def api_press(self, d, on):
         try:
             pi, bi = d['page'], d['button']
             assert type(pi) is int and type(bi) is int and pi >= 0 and bi >= 0
@@ -1501,8 +1709,8 @@ class Handler(BaseHTTPRequestHandler):
             assert b and b['label'] == d.get('label')  # 그새 설정이 바뀌었으면 엉뚱한 걸 누르지 않게
         except (KeyError, IndexError, AssertionError, TypeError):
             return self.send(200, {'ok': False, 'msg': '버튼이 바뀌었어, 다시 눌러줘'})
-        ok, msg = press(b)
-        log('버튼:', b['label'], 'OK' if ok else '실패 ' + msg)
+        ok, msg = press(b, on)
+        log('버튼:', b['label'], '(윈도우)' if on == 'win' else '', 'OK' if ok else '실패 ' + msg)
         self.send(200, {'ok': ok, 'msg': msg})
 
     def hook(self, body):
@@ -1590,6 +1798,27 @@ def pair(conf):
             print_qr(u)
             print('\n' + u)
     print('\n연결 키를 직접 넣을 때: ' + ' '.join(key[i:i + 4] for i in range(0, 24, 4)))
+
+
+def pair_windows(conf, off):
+    """윈도우에서 넣을 연결 코드. 아이패드 키와 따로라서 이것만 끊을 수 있음."""
+    if off:
+        try:
+            os.unlink(os.path.join(STATE_DIR, 'win.key'))
+        except FileNotFoundError:
+            pass
+        print('윈도우 연결을 끊었어. 다시 붙이려면 python3 deck.py windows')
+        return 0
+    k = peek_secret('win.key') or write_secret('win.key', new_deck_key())
+    ips = lan_ips(conf)
+    if not ips:
+        print('주의: 이 PC 주소가 config.json의 allow 안에 없어. 윈도우가 못 들어와.\n')
+    print('윈도우에서 start.cmd를 켜고 이 두 가지를 넣어줘. 코드는 비밀번호 같은 거라 채팅에는 붙이지 마.\n')
+    for ip in ips or ['이 PC의 IP']:
+        print('  주소  %s:%d' % (ip, conf['port']))
+    print('  코드  ' + ' '.join(k[i:i + 4] for i in range(0, 24, 4)))
+    print('\n윈도우 PC의 주소도 allow 안에 있어야 해: ' + ', '.join(map(str, conf['_allow'])))
+    return 0
 
 
 def set_calendar():
@@ -1984,6 +2213,8 @@ def main():
         return new_calendar_button()
     if cmd == 'newmail':
         return new_mail()
+    if cmd == 'windows':
+        return pair_windows(conf, 'off' in sys.argv[2:])
     if cmd == 'calendar':
         return set_calendar()
     if cmd == 'usage':
@@ -1999,6 +2230,7 @@ def main():
     srv.deck_key, srv.hook_key = deck_key(), hook_key()
     signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
     threading.Thread(target=background, daemon=True).start()
+    threading.Thread(target=feel_loop, daemon=True).start()
     threading.Thread(target=calendar_loop, daemon=True).start()
     threading.Thread(target=far_loop, daemon=True).start()
     log('켜짐. 포트 %d, 허용 네트워크 %s' % (conf['port'], ', '.join(map(str, conf['_allow'])) or '이 PC만'))
