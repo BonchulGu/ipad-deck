@@ -1,0 +1,69 @@
+<!doctype html>
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<meta name="apple-mobile-web-app-title" content="버튼판">
+<meta name="theme-color" content="#11161a">
+<link rel="apple-touch-icon" href="/icon.png">
+<link rel="icon" href="/icon.png">
+<link rel="stylesheet" href="/style.css">
+<title>버튼판</title>
+</head>
+<body>
+<aside id="side">
+  <div id="clock"><b id="time">--:--</b><span id="date"></span></div>
+  <h2 id="side-title">Claude Code</h2>
+  <ul id="sessions"></ul>
+  <div id="usage" hidden></div>
+  <dl id="stats"></dl>
+</aside>
+<main id="main">
+  <div id="grid"></div>
+  <div id="memo" hidden>
+    <header>
+      <div id="memo-kind" role="group" aria-label="메모 방식"><button id="kind-text">글자</button><button id="kind-ink">손글씨</button></div>
+      <span id="memo-note" role="status"></span>
+      <button id="memo-alert" hidden></button>
+      <button id="ink-undo">되돌리기</button>
+      <button id="ink-erase" aria-pressed="false">지우개</button>
+      <button id="memo-clear">비우기</button>
+      <button id="memo-open">PC에서 열기</button>
+      <button id="memo-save">저장</button>
+    </header>
+    <textarea id="memo-text" placeholder="펜슬로 여기에 쓰면 글자로 바뀌어" maxlength="20000" spellcheck="false" aria-label="메모"></textarea>
+    <canvas id="ink" aria-label="손글씨 메모"></canvas>
+  </div>
+  <nav id="tabs"></nav>
+</main>
+<section id="ask" hidden>
+  <header><span id="ask-who"></span><span id="ask-left"></span></header>
+  <h1 id="ask-title"></h1>
+  <p id="ask-note"></p>
+  <pre id="ask-body"></pre>
+  <p id="ask-warn"></p>
+  <footer>
+    <button id="ask-deny">거절</button>
+    <button id="ask-term">터미널에서 볼게</button>
+    <button id="ask-allow">허용</button>
+  </footer>
+</section>
+<section id="view" hidden>
+  <header><button id="view-back">버튼으로</button><b id="view-name"></b><button id="view-alert" hidden></button><button id="view-reload">새로고침</button></header>
+  <iframe id="frame" sandbox="allow-scripts allow-same-origin allow-forms" referrerpolicy="no-referrer"></iframe>
+</section>
+<section id="pair" hidden>
+  <form id="pair-form">
+    <h1 id="pair-title">연결 키를 넣어줘</h1>
+    <p>PC에서 <code>python3 deck.py pair</code>를 실행하면 나와. QR을 찍어서 열면 안 넣어도 돼.</p>
+    <input id="pair-key" autocapitalize="none" autocorrect="off" autocomplete="off" spellcheck="false" maxlength="40" aria-label="연결 키">
+    <button>연결</button>
+  </form>
+</section>
+<div id="toast" role="status"></div>
+<script src="/app.js"></script>
+</body>
+</html>

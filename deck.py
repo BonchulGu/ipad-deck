@@ -1,0 +1,1414 @@
+#!/usr/bin/env python3
+"""아이패드 버튼판과 메모 서버. 파이썬 표준 라이브러리만 씀 (3.8 이상).
+
+  python3 deck.py            서버 실행
+  python3 deck.py pair       아이패드 연결용 QR과 주소 보기
+  python3 deck.py check      config.json 검사
+  python3 deck.py sessions   클로드 세션 버튼이 어디로 열리는지 보기 (이름을 붙이면 열어 봄)
+  python3 deck.py newmain    메인 페이지만 새 배치로 바꾸기 (나머지 설정은 그대로, 전 파일은 따로 남김)
+  python3 deck.py newkey     연결 키 새로 만들기 (전에 연결한 기기는 끊김)
+
+안전 규칙
+  - 버튼은 config.json에 적힌 것만 실행한다. 아이패드는 "몇 쪽 몇 번"이나 "어느 세션"만 보내고 명령은 못 보낸다.
+  - 모든 요청에 연결 키로 만든 서명이 있어야 한다. 키 자체는 네트워크로 나가지 않는다.
+  - config.json의 allow에 적힌 네트워크에서 온 접속만 받는다.
+  - 메모는 memo_dir 안에만 저장하고, 파일 이름은 서버가 정한다. 있는 메모를 지우거나 덮어쓰지 않는다.
+"""
+import base64
+import binascii
+import hashlib
+import hmac
+import ipaddress
+import json
+import os
+import re
+import secrets
+import select
+import shutil
+import signal
+import socket
+import subprocess
+import sys
+import threading
+import time
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+import claude_jump
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+WEB = os.path.join(HERE, 'web')
+CONF = os.environ.get('IPAD_DECK_CONFIG') or os.path.join(HERE, 'config.json')
+STATE_DIR = os.environ.get('IPAD_DECK_STATE') or os.path.expanduser('~/.config/ipad-deck')
+ALPHABET = 'abcdefghjkmnpqrstuvwxyz23456789'  # 헷갈리는 글자(i l o 0 1) 뺌
+STATIC = {
+    '/': ('index.html', 'text/html; charset=utf-8'),
+    '/app.js': ('app.js', 'text/javascript; charset=utf-8'),
+    '/style.css': ('style.css', 'text/css; charset=utf-8'),
+    '/icons.json': ('icons.json', 'application/json'),
+    '/icon.png': ('icon.png', 'image/png'),
+}
+ACTIONS = ('url', 'view', 'keys', 'run', 'focus', 'claude')
+CLAUDE_DO = ('next', 'talk', 'stop', 'answer1', 'answer2', 'answer3', 'answer4')
+OPEN_IN = ('app', 'web', 'terminal')
+KEY_RE = re.compile(r'^[A-Za-z0-9_]+(\+[A-Za-z0-9_]+)*$')
+MAX_TEXT = 12000
+CLOCK_SKEW = 60
+
+
+def log(*a):
+    print(time.strftime('%H:%M:%S'), *a, flush=True)
+
+
+# ---------------------------------------------------------------- 키
+
+def read_secret(name, make):
+    path = os.path.join(STATE_DIR, name)
+    try:
+        with open(path) as f:
+            v = f.read().strip()
+        if v:
+            return v
+    except FileNotFoundError:
+        pass
+    return write_secret(name, make())
+
+
+def write_secret(name, value):
+    os.makedirs(STATE_DIR, mode=0o700, exist_ok=True)
+    path = os.path.join(STATE_DIR, name)
+    tmp = path + '.tmp'
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, 'w') as f:
+        f.write(value + '\n')
+    os.replace(tmp, path)
+    return value
+
+
+def new_deck_key():
+    return ''.join(secrets.choice(ALPHABET) for _ in range(24))
+
+
+def deck_key():
+    return read_secret('deck.key', new_deck_key)
+
+
+def hook_key():
+    return read_secret('hook.key', lambda: secrets.token_urlsafe(32))
+
+
+# ---------------------------------------------------------------- 설정
+
+class ConfigError(Exception):
+    pass
+
+
+def load_config(path=CONF):
+    with open(path, encoding='utf-8') as f:
+        raw = f.read()
+    # 줄 맨 앞의 // 는 메모로 본다 (줄 수는 그대로 둬서 오류 줄 번호가 맞음)
+    raw = '\n'.join('' if ln.lstrip().startswith('//') else ln for ln in raw.split('\n'))
+    try:
+        c = json.loads(raw)
+    except json.JSONDecodeError as e:
+        raise ConfigError('%d번째 줄 근처 문법 오류: %s' % (e.lineno, e.msg))
+    if not isinstance(c, dict) or not isinstance(c.get('pages'), list) or not c['pages']:
+        raise ConfigError('pages가 비어 있음')
+    try:
+        c['_allow'] = [ipaddress.ip_network(a, strict=False) for a in c.get('allow', [])]
+    except ValueError as e:
+        raise ConfigError('allow 주소가 이상함: %s' % e)
+    c.setdefault('port', 8790)
+    c.setdefault('approve_wait', 120)
+    c.setdefault('memo_dir', '~/ipad-memo')
+    if not isinstance(c['memo_dir'], str) or not os.path.isabs(expand(c['memo_dir'])):
+        raise ConfigError('memo_dir은 "~/ipad-memo"처럼 전체 경로로 적어야 함')
+    c.setdefault('session_open', 'app')
+    c['app_talk_key'] = str(c.get('app_talk_key', '105'))   # 105는 오른쪽 Ctrl 자리. 자판이 한글이라 한자 키로 바뀌어 있어도 같은 자리
+    if not re.match(r'^[A-Za-z0-9_]{1,30}(\+[A-Za-z0-9_]{1,30}){0,3}$', c['app_talk_key']):
+        raise ConfigError('app_talk_key는 105(오른쪽 Ctrl) 같은 키 번호나 Control_R 같은 키 이름이어야 함')
+    if c['session_open'] not in OPEN_IN:
+        raise ConfigError('session_open은 %s 중 하나여야 함' % ', '.join(OPEN_IN))
+    links = c.setdefault('app_links', {})
+    if not isinstance(links, dict) or any(k not in claude_jump.LINKS or not re.match(r'^claude://\S*\{id\}\S*$', str(v)) for k, v in links.items()):
+        raise ConfigError('app_links는 {"remote": "claude://...{id}"} 모양이어야 함')
+    n = 0
+    for pi, p in enumerate(c['pages']):
+        if not isinstance(p, dict) or not isinstance(p.get('buttons'), list):
+            raise ConfigError('%d쪽에 buttons가 없음' % (pi + 1))
+        ns = p.setdefault('sessions', 0)
+        if type(ns) is not int or not 0 <= ns <= 20:
+            raise ConfigError('"%s" 쪽 sessions는 0에서 20 사이 숫자여야 함' % p.get('name', pi + 1))
+        if len(p['buttons']) + ns > 20:
+            raise ConfigError('"%s" 쪽 버튼이 (세션 자리까지) 20개를 넘음' % p.get('name', pi + 1))
+        for bi, b in enumerate(p['buttons']):
+            where = '"%s" 쪽 %d번 버튼' % (p.get('name', pi + 1), bi + 1)
+            if b is None or b == {}:
+                continue
+            if not isinstance(b, dict) or not str(b.get('label', '')).strip():
+                raise ConfigError(where + ': label이 없음')
+            kinds = [k for k in ACTIONS if k in b]
+            if len(kinds) != 1:
+                raise ConfigError('%s (%s): %s 중 하나만 있어야 함' % (where, b['label'], ', '.join(ACTIONS)))
+            k = kinds[0]
+            v = b[k]
+            if k in ('url', 'view') and not re.match(r'^https?://\S+$', str(v)):
+                raise ConfigError('%s: 주소는 http:// 나 https:// 로 시작해야 함' % where)
+            if k == 'keys' and not (isinstance(v, str) and all(KEY_RE.match(x) for x in v.split()) and v.split()):
+                raise ConfigError('%s: 단축키는 "ctrl+Tab"처럼 적어야 함' % where)
+            if k == 'run' and not (isinstance(v, list) and v and all(isinstance(x, str) for x in v)):
+                raise ConfigError('%s: run은 ["프로그램", "인자"] 목록이어야 함' % where)
+            if k == 'focus' and not (isinstance(v, list) and len(v) == 2 and all(isinstance(x, str) for x in v)
+                                     and re.match(r'^https?://\S+$', v[1])):
+                raise ConfigError('%s: focus는 ["창 제목 일부", "https://..."] 이어야 함' % where)
+            if k == 'claude' and v not in CLAUDE_DO:
+                raise ConfigError('%s: claude는 %s 중 하나여야 함' % (where, ', '.join(CLAUDE_DO)))
+            n += 1
+    c['_count'] = n
+    return c
+
+
+def expand(arg):
+    return os.path.expanduser(arg.replace('{here}', HERE))
+
+
+def missing_program(b):
+    """버튼에 필요한 프로그램이 없으면 이름을 돌려줌."""
+    if 'keys' in b:
+        need = 'xdotool'
+    elif 'focus' in b:
+        need = 'wmctrl'
+    elif 'run' in b:
+        need = expand(b['run'][0])
+    elif 'url' in b:
+        need = 'xdg-open'
+    elif b.get('claude') and b['claude'] != 'next':
+        need = 'xdotool' if not shutil.which('xdotool') else 'wmctrl'
+    else:
+        return None
+    return None if shutil.which(need) else os.path.basename(need)
+
+
+# ---------------------------------------------------------------- 버튼 실행
+
+def spawn(argv):
+    p = subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                         stderr=subprocess.DEVNULL, start_new_session=True, cwd=os.path.expanduser('~'))
+    threading.Thread(target=p.wait, daemon=True).start()
+    return p
+
+
+def run_wait(argv, timeout=5):
+    return subprocess.run(argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                          stderr=subprocess.PIPE, timeout=timeout)
+
+
+def press(b):
+    """config의 버튼 하나 실행. (성공, 보여줄 말)"""
+    miss = missing_program(b)
+    if miss:
+        return False, miss + ' 설치 필요'
+    try:
+        if 'claude' in b:
+            return HUB.claude_button(b['claude'])
+        if 'url' in b:
+            spawn(['xdg-open', b['url']])
+        elif 'focus' in b:
+            title, url = b['focus']
+            if run_wait(['wmctrl', '-a', title]).returncode != 0:
+                spawn(['xdg-open', url])
+        elif 'keys' in b:
+            r = run_wait(['xdotool', 'key', '--clearmodifiers'] + b['keys'].split())
+            if r.returncode != 0 or b'No such key' in r.stderr:
+                return False, '키 입력 실패'
+        elif 'run' in b:
+            p = spawn([expand(a) for a in b['run']])
+            try:  # 바로 죽는 경우만 잡아서 알려줌
+                if p.wait(0.4) != 0:
+                    return False, '실행했는데 바로 꺼졌어'
+            except subprocess.TimeoutExpired:
+                pass
+        else:
+            return False, '아이패드에서 여는 버튼'
+    except (OSError, subprocess.SubprocessError) as e:
+        return False, '실행 실패: %s' % type(e).__name__
+    return True, ''
+
+
+# ---------------------------------------------------------------- 메모
+
+MEMO_LOCK = threading.Lock()
+MEMO_SEEN = {}   # 저장은 됐는데 답이 안 가서 다시 온 메모를 두 번 적지 않으려고 기억
+MEMO_MAX = 20000
+NOT_TEXT = re.compile('[\x00-\x08\x0b-\x1f\x7f]')
+
+
+def check_png(b):
+    """끝까지 멀쩡한 PNG인지 확인."""
+    if b[:8] != b'\x89PNG\r\n\x1a\n' or b[12:16] != b'IHDR':
+        return False
+    i = 8
+    while i + 12 <= len(b):
+        n = int.from_bytes(b[i:i + 4], 'big')
+        kind = b[i + 4:i + 8]
+        i += 12 + n
+        if i > len(b) or binascii.crc32(b[i - 8 - n:i - 4]) != int.from_bytes(b[i - 4:i], 'big'):
+            return False
+        if kind == b'IEND':
+            return i == len(b)
+    return False
+
+
+def memo_file(folder, now):
+    return os.path.join(folder, time.strftime('%Y-%m-%d', now) + '.txt')
+
+
+def save_memo(folder, d):
+    """메모 하나를 오늘 파일 끝에 덧붙임. 손글씨는 PNG로 저장하고 파일 이름을 적음. (성공, 보여줄 말)"""
+    mid = str(d.get('id') or '')[:64]
+    kind = d.get('kind')
+    if kind == 'text':
+        text = d.get('text')
+        if not isinstance(text, str) or not text.strip():
+            return False, '빈 메모야'
+        if len(text) > MEMO_MAX:
+            return False, '메모가 너무 길어. 나눠서 저장해줘'
+        text = NOT_TEXT.sub('', text.replace('\r\n', '\n').replace('\r', '\n')).strip('\n')
+        png = None
+    elif kind == 'ink':
+        try:
+            png = base64.b64decode(str(d.get('png') or ''), validate=True)
+        except (ValueError, binascii.Error):
+            png = b''
+        if not check_png(png):
+            return False, '그림이 깨져서 저장 못 했어'
+    else:
+        return False, '모르는 메모야'
+    with MEMO_LOCK:
+        if mid and mid in MEMO_SEEN:
+            return True, MEMO_SEEN[mid]
+        now = time.localtime()
+        os.makedirs(folder, mode=0o700, exist_ok=True)
+        if png is not None:
+            stem = time.strftime('%Y-%m-%d_%H%M%S', now)
+            for n in range(1, 100):
+                name = stem + ('' if n == 1 else '_%d' % n) + '.png'
+                try:
+                    fd = os.open(os.path.join(folder, name), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+                    break
+                except FileExistsError:
+                    continue
+            else:
+                return False, '잠시 뒤에 다시 저장해줘'
+            with os.fdopen(fd, 'wb') as f:
+                f.write(png)
+            text = '손글씨 ' + name
+        fd = os.open(memo_file(folder, now), os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+        with os.fdopen(fd, 'a', encoding='utf-8') as f:
+            f.write('[%s]\n%s\n\n' % (time.strftime('%H:%M', now), text))
+            f.flush()
+            os.fsync(f.fileno())
+        msg = time.strftime('%H:%M', now) + ' PC에 저장했어'
+        if mid:
+            if len(MEMO_SEEN) > 500:
+                MEMO_SEEN.clear()
+            MEMO_SEEN[mid] = msg
+        return True, msg
+
+
+def open_memo(folder):
+    if not shutil.which('xdg-open'):
+        return False, 'xdg-open 설치 필요'
+    today = memo_file(folder, time.localtime())
+    if os.path.exists(today):
+        spawn(['xdg-open', today])
+    elif os.path.isdir(folder):
+        spawn(['xdg-open', folder])
+    else:
+        return False, '아직 저장한 메모가 없어'
+    return True, 'PC에 열었어'
+
+
+# ---------------------------------------------------------------- Claude Code 상태
+
+HIDDEN = re.compile('[\u0000-\u0008\u000b-\u001f\u007f-\u009f\u200b-\u200f\u2028-\u202e\u2060-\u2069\ufeff]')
+
+
+def visible(s):
+    """안 보이는 글자나 글자 방향을 뒤집는 글자는 코드로 드러냄."""
+    return HIDDEN.sub(lambda m: '⟦U+%04X⟧' % ord(m.group()), s)
+
+
+def describe(tool, ti):
+    """허용할지 정하는 데 필요한 내용 전부. (제목, 본문, 나머지, 잘렸는지)"""
+    ti = dict(ti) if isinstance(ti, dict) else {'input': ti}
+    note = str(ti.pop('description', '') or '')
+    if 'command' in ti:
+        body = str(ti.pop('command'))
+    elif 'file_path' in ti or 'notebook_path' in ti:
+        body = str(ti.pop('file_path', None) or ti.pop('notebook_path', ''))
+        if 'old_string' in ti:
+            body += '\n\n' + '\n'.join('- ' + x for x in str(ti.pop('old_string')).split('\n'))
+            body += '\n' + '\n'.join('+ ' + x for x in str(ti.pop('new_string', '')).split('\n'))
+        elif 'content' in ti:
+            body += '\n\n' + str(ti.pop('content'))
+    elif 'url' in ti:
+        body = str(ti.pop('url'))
+    else:
+        body = json.dumps(ti, ensure_ascii=False, indent=2)
+        ti = {}
+    extra = '\n'.join('%s: %s' % (k, json.dumps(v, ensure_ascii=False)) for k, v in ti.items()
+                      if v not in (None, False, ''))
+    cut = len(body) + len(extra) > MAX_TEXT
+    return visible(note)[:400], visible(body)[:MAX_TEXT], visible(extra)[:MAX_TEXT], cut
+
+
+def web_build():
+    """화면 파일이 바뀌면 달라지는 값. 바뀌면 아이패드가 알아서 새로 불러옴."""
+    h = hashlib.sha256()
+    for name in ('index.html', 'app.js', 'style.css', 'icons.json'):
+        try:
+            with open(os.path.join(WEB, name), 'rb') as f:
+                h.update(f.read())
+        except OSError:
+            pass
+    return h.hexdigest()[:12]
+
+
+class Hub:
+    """세션 상태, 허용 요청, 아이패드에 보낼 화면 상태."""
+
+    def __init__(self):
+        self.cv = threading.Condition()
+        self.version = 1
+        self.sessions = {}
+        self.requests = {}
+        self.last_poll = 0.0
+        self.polling = 0
+        self.stats = {}
+        self.config = None
+        self.config_error = ''
+        self.config_mtime = None
+        self.missing = {}
+        self.build = web_build()
+        self.sel = None          # 마지막으로 연 세션
+        self.usage = None
+        self.jump_lock = threading.Lock()
+        self.poll_ok = None
+        self.slots = []          # 세션 버튼 자리. 자리마다 세션 번호
+        self.closed = {}         # 최근에 쓰고 닫은 세션
+        self.used = {}
+        self.talking = None      # 앱에 말하는 중이면 (누르고 있는 키, 저절로 뗄 때)
+        self.talk_lock = threading.Lock()
+
+    def bump(self):
+        self.version += 1
+        self.cv.notify_all()
+
+    # 아이패드가 지금 보고 있는지
+    def watching(self):
+        return self.polling > 0 or time.time() - self.last_poll < 6
+
+    def reload_config(self, force=False):
+        try:
+            m = os.stat(CONF).st_mtime_ns
+        except OSError:
+            m = None
+        if not force and m == self.config_mtime:
+            return
+        self.config_mtime = m
+        try:
+            c = load_config()
+            miss = {}
+            for pi, p in enumerate(c['pages']):
+                for bi, b in enumerate(p['buttons']):
+                    if b:
+                        x = missing_program(b)
+                        if x:
+                            miss[(pi, bi)] = x
+            with self.cv:
+                self.config, self.config_error, self.missing = c, '', miss
+                self.bump()
+            log('설정 읽음: 버튼 %d개%s' % (c['_count'], ', 프로그램 없는 버튼 %d개' % len(miss) if miss else ''))
+        except (ConfigError, OSError, UnicodeDecodeError) as e:
+            with self.cv:
+                self.config_error = str(e)
+                self.bump()
+            log('설정 오류 (전 설정을 계속 씀):', e)
+
+    def session(self, d):
+        sid = str(d.get('session_id') or '')[:80]
+        if not sid:
+            return None
+        s = self.sessions.get(sid)
+        if s is None:
+            s = self.sessions[sid] = {'id': sid, 'name': '', 'state': 'idle', 'detail': '', 'since': time.time(),
+                                      'seen': 0.0, 'pid': None, 'at': 0.0, 'born': time.time(), 'remote': None, 'fixed': False, 'choices': None,
+                                      'typed': 0.0, 'raw': '', 'also': [], 'apped': None}
+        cwd = str(d.get('cwd') or '')
+        title = str(d.get('session_title') or '')
+        if title and not s['fixed']:
+            s['name'] = visible(title)[:60]
+        elif cwd and not s['name']:
+            s['name'] = visible(os.path.basename(cwd.rstrip('/')) or cwd)[:60]
+        if isinstance(d.get('_pid'), int):
+            s['pid'] = d['_pid']
+        if '_remote' in d:
+            s['remote'] = claude_jump.remote_id(d['_remote'])
+        s['seen'] = time.time()
+        return s
+
+    @staticmethod
+    def learn(s, talk):
+        """사람이 마지막으로 말한 때를 적음. 0이면 자동으로 도는 세션이거나 아직 아무 말도 안 한 세션이라 화면에 안 보임."""
+        if talk:
+            s['typed'] = 0.0 if '/.claude-mem' in talk['cwd'] else talk['typed']
+            s['also'] = [x for x in (talk['title'], talk['auto']) if x]
+
+    def mine(self):
+        return {k: s for k, s in self.sessions.items() if s['typed']}
+
+    def poll_sessions(self):
+        """켜져 있는 세션을 직접 읽어서 맞춤. 플러그인이 없어도 목록과 상태가 나옴."""
+        t0 = time.time()
+        rows = claude_jump.list_sessions()
+        if rows is None:
+            if self.poll_ok is not False:
+                log('claude agents --json을 못 읽었어. 플러그인 소식만 보여줌')
+            self.poll_ok = False
+            return
+        self.poll_ok = True
+        remote = {r['pid']: claude_jump.remote_from_file(r['pid']) for r in rows}
+        talks = {r['sessionId']: claude_jump.talk_of(r['sessionId']) for r in rows}
+        with self.cv:
+            before = json.dumps(self.sessions, sort_keys=True, default=str)
+            live = {r['sessionId']: r['pid'] for r in rows}
+            pids = set(live.values())
+            for k, s in list(self.sessions.items()):  # /clear 하면 같은 창에서 번호가 바뀜
+                if k not in live and s['pid'] in pids and s['at'] < t0 - 5:
+                    self.drop_requests(k)
+                    del self.sessions[k]
+                    if self.sel == k:
+                        self.sel = next(i for i, p in live.items() if p == s['pid'])
+            for r in rows:
+                s = self.session({'session_id': r['sessionId'], 'cwd': r.get('cwd'), '_pid': r['pid']})
+                if isinstance(r.get('startedAt'), (int, float)):
+                    s['born'] = r['startedAt'] / 1000
+                if r.get('name'):
+                    s['raw'], s['fixed'] = str(r['name']), True
+                    s['name'] = visible(claude_jump.label(talks.get(s['id']), s['raw'], str(r.get('cwd') or '')))[:60]
+                self.learn(s, talks[s['id']])
+                if remote[r['pid']]:
+                    s['remote'] = remote[r['pid']]
+                if s['at'] > t0 - 5 or self.pending_for(s['id']):
+                    continue  # 방금 온 플러그인 소식이 더 정확함
+                st = r.get('status')
+                if st == 'waiting' and s['state'] != 'ask':
+                    self.set_state(s, 'ask', '허용 대기' if 'permission' in str(r.get('waitingFor')) else '답 기다림')
+                elif st == 'busy' and s['state'] != 'working':
+                    self.set_state(s, 'working')
+                elif st == 'idle' and s['state'] in ('working', 'ask') and not s['detail'].startswith('뒤에서'):
+                    self.set_state(s, 'done')
+            if json.dumps(self.sessions, sort_keys=True, default=str) != before:
+                self.bump()
+
+    def place(self):
+        """최근에 쓴 세션을 버튼 자리에 놓음. 한 번 놓인 자리는 목록에서 빠질 때까지 안 바뀌어서 잘못 누를 일이 적음."""
+        room = max([p.get('sessions', 0) for p in (self.config or {}).get('pages', [])] or [0])
+        with self.cv:
+            live = set(self.sessions)
+        rows = claude_jump.recent(room + len(live), live) if room else []
+        with self.cv:
+            self.used = {r['id']: r['typed'] for r in rows}
+            shut = {r['id']: {'id': r['id'], 'name': visible(r['name'])[:60], 'cwd': r['cwd'], 'closed': True, 'pid': None}
+                    for r in rows if r['id'] not in self.sessions}
+            when = {k: s['typed'] for k, s in self.mine().items()}
+            when.update({k: self.used[k] for k in shut})
+            top = sorted(when, key=lambda k: (-when[k], k))[:room]
+            slots = [k if k in top else None for k in self.slots[:room]]
+            new = [k for k in top if k not in slots]
+            for i in range(room):
+                if i >= len(slots):
+                    slots.append(None)
+                if slots[i] is None and new:
+                    slots[i] = new.pop(0)
+            if slots != self.slots or shut != self.closed:
+                self.slots, self.closed = slots, shut
+                self.bump()
+
+    def target(self):
+        """번호로 답할 세션. 고른 세션이 기다리면 그것, 아니면 기다리는 게 하나뿐일 때만 그것. (번호, 못 정한 이유)"""
+        ids = [k for k, s in self.mine().items() if s['state'] == 'ask' and not self.pending_for(k)]
+        if self.sel in ids:
+            return self.sel, ''
+        if len(ids) == 1:
+            return ids[0], ''
+        return None, '답 기다리는 세션이 %d개야. 세션부터 눌러줘' % len(ids) if ids else '지금 답을 기다리는 세션이 없어'
+
+    def seen(self, s):
+        """끝난 걸 확인함. 끝난 때는 그대로 두고 색만 쉬는 중으로."""
+        if s['state'] in ('done', 'error'):
+            s['state'], s['detail'] = 'idle', ''
+            self.bump()
+
+    def look(self):
+        """끝난 세션을 PC에서 봤는지. 그 세션 창이 맨 앞에 있고, 끝난 뒤에 키보드나 마우스를 만졌을 때만 본 걸로 침."""
+        with self.cv:
+            fresh = [dict(s) for s in self.mine().values() if s['state'] in ('done', 'error')]
+        if not fresh:
+            return
+        saw = set()
+        for s in fresh:
+            if s['apped'] is None:
+                s['apped'] = bool(claude_jump.app_record(s['id']))
+            if s['apped'] and claude_jump.app_focused(s['id']) > s['since'] + 1:
+                saw.add(s['id'])
+        idle = claude_jump.idle_seconds()
+        front = claude_jump.looking_at(fresh) if idle is not None else None
+        with self.cv:
+            for f in fresh:
+                s = self.sessions.get(f['id'])
+                if not s or s['since'] != f['since']:
+                    continue
+                s['apped'] = f['apped']
+                if f['id'] in saw or (f['id'] == front and time.time() - s['since'] > idle + 1):
+                    self.seen(s)
+
+    def talk(self):
+        """클로드 앱이 맨 앞이면 받아쓰기 키를 누르고 있음. 다시 누르면 뗌. 앱이 앞에 없으면 None."""
+        with self.talk_lock:
+            if self.talking:
+                self.hush()
+                return True, '받아쓰기 끝. 글자가 곧 들어가'
+            if not claude_jump.app_in_front():
+                return None
+            key = (self.config or {}).get('app_talk_key', '105')
+            if not claude_jump.hold(key, True):
+                return False, '받아쓰기 키를 못 눌렀어'
+            with self.cv:
+                self.talking = (key, time.time() + 115)   # 앱은 2분이면 스스로 멈춤
+                self.bump()
+        threading.Thread(target=self.hush_later, daemon=True).start()
+        return True, '말해줘. 끝나면 한 번 더 눌러'
+
+    def hush(self):
+        with self.cv:
+            t, self.talking = self.talking, None
+            self.bump()
+        if t and not claude_jump.hold(t[0], False):
+            claude_jump.hold(t[0], False)
+
+    def hush_later(self):
+        """키가 눌린 채로 남으면 PC 키보드가 이상해지니까, 시간이 지나거나 아이패드가 끊기면 뗌."""
+        while self.talking:
+            time.sleep(0.5)
+            with self.talk_lock:
+                if self.talking and (time.time() > self.talking[1] or not self.watching()):
+                    self.hush()
+
+    def read_usage(self):
+        """bin/statusline.py가 적어 둔 사용량. 지난 시간대 숫자는 안 보여줌."""
+        out = {}
+        try:
+            with open(os.path.join(STATE_DIR, 'usage.json')) as f:
+                d = json.load(f)
+            for k in ('five_hour', 'seven_day'):
+                w = d.get(k) or {}
+                if isinstance(w.get('used_percentage'), (int, float)) and w.get('resets_at', 0) > time.time():
+                    out[k] = {'used': max(0, min(100, round(w['used_percentage']))), 'left': round(w['resets_at'] - time.time())}
+        except (OSError, ValueError, AttributeError, TypeError):
+            pass
+        with self.cv:
+            if {k: v['used'] for k, v in out.items()} != {k: v['used'] for k, v in (self.usage or {}).items()}:
+                self.usage = out
+                self.bump()
+
+    def jump(self, sid):
+        with self.cv:
+            s = self.sessions.get(sid) or self.closed.get(sid)
+            s = dict(s) if s else None
+            c = self.config or {}
+        if not s:
+            return False, '이미 닫힌 세션이야'
+        if not self.jump_lock.acquire(timeout=6):
+            return False, '앞에 누른 걸 여는 중이야'
+        try:
+            ok, msg = claude_jump.go(s, c.get('session_open', 'app'), c.get('app_links'))
+        finally:
+            self.jump_lock.release()
+        if ok:
+            with self.cv:
+                self.sel = sid if sid in self.sessions else None
+                if self.sel:
+                    self.seen(self.sessions[sid])
+                self.bump()
+        return ok, msg
+
+    def claude_button(self, what):
+        if what == 'next':
+            with self.cv:
+                w = [(s['since'], k) for k, s in self.mine().items() if s['state'] == 'ask' or self.pending_for(k)]
+                w.sort()
+                ids = [k for _, k in w]
+                if not ids:
+                    return False, '지금 답을 기다리는 세션이 없어'
+                sid = ids[(ids.index(self.sel) + 1) % len(ids)] if self.sel in ids else ids[0]
+            return self.jump(sid)
+        if what.startswith('answer'):
+            with self.cv:
+                sid, why = self.target()
+                s = dict(self.sessions[sid]) if sid else None
+            if not s:
+                return False, why
+            with self.jump_lock:
+                ok, msg = claude_jump.answer(s, int(what[-1]))
+            if ok:
+                with self.cv:
+                    q = self.sessions[sid]['choices'] if sid in self.sessions else None
+                    if q and q.get('more'):
+                        q['more'] -= 1   # 이어지는 질문이 남아 있음
+                    elif sid in self.sessions and self.sessions[sid]['state'] == 'ask':
+                        self.set_state(self.sessions[sid], 'working', '%s번으로 답함' % what[-1])
+                        self.sessions[sid]['at'] = time.time()
+                    self.bump()
+            return ok, s['name'] + '에 %s번으로 답했어' % what[-1] if ok else msg
+        if what == 'talk':
+            r = self.talk()
+            if r:
+                return r
+        with self.cv:
+            s = self.sessions.get(self.sel)
+            s = dict(s) if s else None
+        if not s:
+            return False, '먼저 세션 버튼을 눌러줘'
+        if what == 'stop':
+            with self.cv:
+                busy = s['state'] in ('working', 'ask') or bool(self.pending_for(s['id']))
+            if not busy:
+                return False, s['name'] + ' 세션은 지금 하는 작업이 없어'
+        with self.jump_lock:
+            ok, msg = claude_jump.stop(s) if what == 'stop' else claude_jump.send_key(s, 'space')
+        if not ok and what == 'talk' and '터미널' in msg:
+            msg = '클로드 앱을 먼저 앞에 띄우고 눌러줘'
+        return ok, '' if ok else msg
+
+    @staticmethod
+    def set_state(s, state, detail=''):
+        if s['state'] != state:
+            s['since'] = time.time()
+        s['choices'] = None
+        s['state'], s['detail'] = state, visible(detail)[:120]
+
+    def event(self, d):
+        name = d.get('hook_event_name')
+        known = self.sessions.get(str(d.get('session_id') or ''))
+        talk = claude_jump.talk_of(d.get('session_id')) if not (known and known['typed']) or name == 'UserPromptSubmit' else None
+        at = float(d.get('_at') or time.time())
+        with self.cv:
+            sid = str(d.get('session_id') or '')[:80]
+            if name == 'SessionEnd':
+                self.sessions.pop(sid, None)
+                self.drop_requests(sid)
+                self.bump()
+                return
+            s = self.session(d)
+            if s is None or at < s['at']:
+                return  # 늦게 도착한 옛 소식
+            s['at'] = at
+            self.learn(s, talk)
+            if name == 'SessionStart':
+                if d.get('source') != 'compact':
+                    self.set_state(s, 'idle')
+            elif name == 'UserPromptSubmit':
+                self.set_state(s, 'working')
+            elif name == 'PreToolUse':
+                tool = str(d.get('tool_name') or '')
+                if tool in ('AskUserQuestion', 'ExitPlanMode'):
+                    self.set_state(s, 'ask', '터미널에서 답해줘')
+                    s['choices'] = self.choices(tool, d.get('_ask'))
+                    if s['choices'] and not s['choices']['multi']:
+                        s['detail'] = '번호로 답할 수 있어'
+                else:
+                    ti = d.get('tool_input') if isinstance(d.get('tool_input'), dict) else {}
+                    self.set_state(s, 'working', str(ti.get('description') or tool))
+            elif name in ('PostToolUse', 'PostToolUseFailure'):
+                self.set_state(s, 'working', s['detail'] if s['state'] == 'working' else '')
+            elif name in ('Stop', 'StopFailure', 'Interrupt'):
+                self.drop_requests(sid)
+                bg = d.get('background_tasks')
+                if name == 'StopFailure':
+                    self.set_state(s, 'error', '오류로 멈춤')
+                elif name == 'Interrupt':
+                    self.set_state(s, 'idle', '중단함')
+                elif isinstance(bg, list) and bg:
+                    self.set_state(s, 'working', '뒤에서 %d개 실행 중' % len(bg))
+                else:
+                    self.set_state(s, 'done')
+            elif name == 'Notification':
+                t = d.get('notification_type')
+                if t == 'permission_prompt' and s['state'] != 'ask' and not self.pending_for(sid):
+                    self.set_state(s, 'ask', '터미널에서 허용 대기')
+                elif t in ('elicitation_dialog', 'elicitation_url_dialog'):
+                    self.set_state(s, 'ask', '터미널에서 답해줘')
+                elif t == 'idle_prompt' and s['state'] == 'working':
+                    self.set_state(s, 'done')
+            self.bump()
+
+    @staticmethod
+    def choices(tool, q):
+        """질문의 보기. 번호 버튼에 보여주고, 없는 번호를 막는 데 씀."""
+        if tool == 'ExitPlanMode':
+            return {'n': 3, 'multi': False, 'labels': []}
+        try:
+            ns = [int(x) for x in q['n']]
+            labels = [visible(str(x))[:40] for x in q['labels']][:4] if len(ns) == 1 else []
+            return {'n': min(ns), 'multi': bool(q['multi']), 'labels': labels, 'more': len(ns) - 1}
+        except (TypeError, KeyError, ValueError):
+            return None
+
+    def pending_for(self, sid):
+        return [r for r in self.requests.values() if r['sid'] == sid and r['decision'] is None]
+
+    def drop_requests(self, sid):
+        for r in self.pending_for(sid):
+            r['decision'] = 'gone'
+
+    def permission(self, d, alive):
+        """허용 요청 하나를 아이패드에 띄우고 답을 기다림. allow, deny, None(터미널에서) 중 하나."""
+        tool = str(d.get('tool_name') or '')
+        talk = claude_jump.talk_of(d.get('session_id'))
+        with self.cv:
+            s = self.session(d)
+            if s is not None:
+                self.learn(s, talk)
+                if not s['typed']:
+                    return None   # 자동으로 도는 세션의 요청은 아이패드에 안 띄움
+            wait = int((self.config or {}).get('approve_wait', 120))
+            if s is not None:
+                s['at'] = max(s['at'], float(d.get('_at') or time.time()))
+            if s is None or tool in ('AskUserQuestion', 'ExitPlanMode') or wait <= 0 or not self.watching():
+                if s is not None:
+                    q = s['choices']
+                    self.set_state(s, 'ask', '터미널에서 답해줘')
+                    s['choices'] = q if tool in ('AskUserQuestion', 'ExitPlanMode') else None
+                    self.bump()
+                return None
+            note, body, extra, cut = describe(tool, d.get('tool_input'))
+            rid = secrets.token_hex(8)
+            r = {'id': rid, 'sid': s['id'], 'tool': visible(tool)[:80], 'note': note, 'body': body, 'extra': extra,
+                 'cut': cut, 'cwd': visible(str(d.get('cwd') or ''))[:200], 'agent': visible(str(d.get('agent_type') or ''))[:40],
+                 'until': time.time() + wait, 'decision': None}
+            self.requests[rid] = r
+            self.set_state(s, 'ask', tool)
+            self.bump()
+            try:
+                while r['decision'] is None and time.time() < r['until']:
+                    if not alive():
+                        r['decision'] = 'gone'
+                        break
+                    if not self.watching():
+                        break
+                    self.cv.wait(0.5)
+            finally:
+                del self.requests[rid]
+                dec = r['decision'] if r['decision'] in ('allow', 'deny') else None
+                if not self.pending_for(s['id']):
+                    if dec:
+                        self.set_state(s, 'working')
+                    elif r['decision'] != 'gone':
+                        self.set_state(s, 'ask', '터미널에서 답해줘')
+                    s['at'] = max(s['at'], time.time())
+                self.bump()
+            return dec
+
+    def decide(self, rid, what):
+        with self.cv:
+            r = self.requests.get(rid)
+            if r is None or r['decision'] is not None:
+                return False
+            if what == 'allow' and r['cut']:
+                return False  # 전부 못 보여준 건 여기서 허용 못 함
+            if what not in ('allow', 'deny', 'terminal'):
+                return False
+            r['decision'] = what
+            self.cv.notify_all()
+            return True
+
+    def prune(self):
+        with self.cv:
+            gone = [k for k, s in self.sessions.items()
+                    if (s['pid'] and not os.path.exists('/proc/%d' % s['pid'])) or time.time() - s['seen'] > 43200]
+            for k in gone:
+                self.drop_requests(k)
+                del self.sessions[k]
+            if self.sel not in self.sessions:
+                self.sel = None
+            if gone:
+                self.bump()
+
+    def snapshot(self):
+        now = time.time()
+        ses = []
+        for s in self.mine().values():
+            st = 'ask' if self.pending_for(s['id']) else s['state']
+            ses.append({'id': s['id'], 'name': s['name'], 'state': st, 'detail': s['detail'], 'born': s['born'], 'sel': s['id'] == self.sel,
+                        'since': round(now - (s['typed'] if st == 'idle' else s['since'])), 'quiet': round(now - s['seen'])})
+        ses.sort(key=lambda x: (x['born'], x['id']))
+        by = {s['id']: s for s in ses}
+        slots = [by.get(k) or (dict({x: self.closed[k][x] for x in ('id', 'name')}, state='closed', since=round(now - self.used.get(k, now)), sel=False)
+                               if k in self.closed else None) for k in self.slots]
+        aim = self.target()[0]
+        ans = None
+        if aim:
+            q = self.sessions[aim]['choices'] or {}
+            ans = {'name': self.sessions[aim]['name'], 'n': q.get('n', 4), 'labels': q.get('labels', [])}
+        names = {s['id']: s['name'] for s in self.sessions.values()}
+        req = [dict({k: r[k] for k in ('id', 'tool', 'note', 'body', 'extra', 'cut', 'cwd', 'agent')},
+                    session=names.get(r['sid'], ''), left=max(0, round(r['until'] - now)))
+               for r in self.requests.values() if r['decision'] is None]
+        pages = []
+        for pi, p in enumerate((self.config or {}).get('pages', [])):
+            bs = []
+            for bi, b in enumerate(p['buttons']):
+                if not b:
+                    bs.append(None)
+                    continue
+                o = {'label': b['label'], 'icon': b.get('icon', ''), 'color': b.get('color', ''),
+                     'confirm': bool(b.get('confirm')), 'kind': next(k for k in ACTIONS if k in b)}
+                if 'view' in b:
+                    o['view'] = b['view']
+                if str(b.get('claude', '')).startswith('answer'):
+                    o['answer'] = int(b['claude'][-1])
+                if b.get('claude') == 'talk' and self.talking:
+                    o['live'] = '듣는 중'
+                if (pi, bi) in self.missing:
+                    o['missing'] = self.missing[(pi, bi)]
+                bs.append(o)
+            pages.append({'name': p.get('name', str(pi + 1)), 'buttons': bs, 'sessions': p.get('sessions', 0)})
+        return {'v': self.version, 'now': now, 'sessions': ses, 'slots': slots, 'answer': ans, 'requests': req, 'pages': pages,
+                'stats': self.stats, 'usage': self.usage or {}, 'error': self.config_error, 'build': self.build}
+
+
+HUB = Hub()
+
+
+# ---------------------------------------------------------------- PC 상태
+
+def cpu_times():
+    with open('/proc/stat') as f:
+        v = [int(x) for x in f.readline().split()[1:9]]
+    return sum(v), v[3] + v[4]
+
+
+def gpu_stats():
+    if not shutil.which('nvidia-smi'):
+        return None
+    try:
+        r = run_wait(['nvidia-smi', '--query-gpu=utilization.gpu,temperature.gpu,memory.used,memory.total',
+                      '--format=csv,noheader,nounits'], 4)
+        u, t, mu, mt = [float(x) for x in r.stdout.decode().splitlines()[0].split(',')]
+        return {'gpu': round(u), 'temp': round(t), 'vram': round(100 * mu / mt)}
+    except (OSError, ValueError, IndexError, subprocess.SubprocessError, ZeroDivisionError):
+        return None
+
+
+def background():
+    last = None
+    n = 0
+    while True:
+        try:
+            HUB.reload_config()
+            HUB.prune()
+            if HUB.watching() and n % 2 == 1:
+                HUB.poll_sessions()
+                HUB.place()
+                HUB.look()
+                HUB.read_usage()
+            if HUB.watching() and n % 2 == 0:
+                st = {}
+                now = cpu_times()
+                if last and now[0] > last[0]:
+                    st['cpu'] = round(100 * (1 - (now[1] - last[1]) / (now[0] - last[0])))
+                last = now
+                with open('/proc/meminfo') as f:
+                    mi = dict((ln.split(':')[0], int(ln.split()[1])) for ln in f if ':' in ln)
+                st['ram'] = round(100 * (1 - mi['MemAvailable'] / mi['MemTotal']))
+                st.update(gpu_stats() or {})
+                with HUB.cv:
+                    if st != HUB.stats:
+                        HUB.stats = st
+                        HUB.bump()
+        except Exception as e:  # 상태 표시가 서버를 죽이면 안 됨
+            log('상태 읽기 오류:', repr(e))
+        n += 1
+        time.sleep(2)
+
+
+# ---------------------------------------------------------------- 서명 확인
+
+class Nonces:
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.seen = {}
+
+    def fresh(self, n):
+        now = time.time()
+        with self.lock:
+            if len(self.seen) > 5000:
+                self.seen = {k: t for k, t in self.seen.items() if now - t < 2 * CLOCK_SKEW + 5}
+            if n in self.seen and now - self.seen[n] < 2 * CLOCK_SKEW + 5:
+                return False
+            self.seen[n] = now
+            return True
+
+
+NONCES = Nonces()
+
+
+def sign(key, path, ts, nonce, body):
+    msg = '\n'.join([path, ts, nonce, hashlib.sha256(body).hexdigest()])
+    return hmac.new(key.encode(), msg.encode(), hashlib.sha256).hexdigest()
+
+
+class Handler(BaseHTTPRequestHandler):
+    protocol_version = 'HTTP/1.1'
+    server_version = 'deck'
+    sys_version = ''
+    timeout = 75
+
+    def log_message(self, *a):
+        pass
+
+    def send(self, code, body=b'', ctype='application/json', extra=()):
+        if isinstance(body, (dict, list)):
+            body = json.dumps(body, ensure_ascii=False).encode()
+        self.send_response(code)
+        self.send_header('Content-Type', ctype)
+        self.send_header('Content-Length', str(len(body)))
+        self.send_header('Cache-Control', 'no-store')
+        self.send_header('X-Content-Type-Options', 'nosniff')
+        self.send_header('Referrer-Policy', 'no-referrer')
+        self.send_header('X-Frame-Options', 'DENY')
+        for k, v in extra:
+            self.send_header(k, v)
+        self.end_headers()
+        if self.command != 'HEAD':
+            self.wfile.write(body)
+
+    def peer(self):
+        ip = ipaddress.ip_address(self.client_address[0])
+        return getattr(ip, 'ipv4_mapped', None) or ip
+
+    def allowed(self):
+        ip = self.peer()
+        return ip.is_loopback or any(ip in n for n in (HUB.config or {}).get('_allow', []))
+
+    def refuse(self):
+        log('막음:', self.client_address[0], self.path[:60])
+        self.close_connection = True
+        self.send(403, {'error': 'not allowed'})
+
+    def do_GET(self):
+        if not self.allowed():
+            return self.refuse()
+        path = self.path.split('?')[0]
+        if path not in STATIC:
+            return self.send(404, {'error': 'not found'})
+        name, ctype = STATIC[path]
+        with open(os.path.join(WEB, name), 'rb') as f:
+            data = f.read()
+        csp = ("default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self'; "
+               "connect-src 'self'; frame-src http: https:; base-uri 'none'; form-action 'none'")
+        self.send(200, data, ctype, [('Content-Security-Policy', csp)])
+
+    do_HEAD = do_GET
+
+    def do_POST(self):
+        if not self.allowed():
+            return self.refuse()
+        try:
+            n = int(self.headers.get('Content-Length', '0'))
+        except ValueError:
+            n = -1
+        if n < 0 or n > 4_000_000:
+            self.close_connection = True
+            return self.send(413, {'error': 'too big'})
+        body = self.rfile.read(n)
+        if self.path.startswith('/hook/'):
+            return self.hook(body)
+        h = self.headers
+        ts, nonce, sig = h.get('X-Deck-Time', ''), h.get('X-Deck-Nonce', ''), h.get('X-Deck-Sig', '')
+        good = hmac.compare_digest(sign(self.server.deck_key, self.path, ts, nonce, body).encode(), sig.encode('utf-8', 'replace'))
+        if not good:
+            time.sleep(0.3)
+            return self.send(401, {'error': 'key', 'now': time.time()})
+        try:
+            late = abs(time.time() - float(ts)) > CLOCK_SKEW
+        except ValueError:
+            late = True
+        if late:  # 아이패드 시계가 다르면 now를 보고 맞춰서 다시 보냄
+            return self.send(401, {'error': 'time', 'now': time.time()})
+        if len(nonce) < 12 or not NONCES.fresh(nonce):
+            return self.send(401, {'error': 'replay', 'now': time.time()})
+        try:
+            d = json.loads(body or b'{}')
+            assert isinstance(d, dict)
+        except (ValueError, AssertionError):
+            return self.send(400, {'error': 'json'})
+        if self.path == '/api/state':
+            return self.api_state(d)
+        if self.path == '/api/press':
+            return self.api_press(d)
+        if self.path == '/api/jump':
+            ok, msg = HUB.jump(str(d.get('id') or '')[:80])
+            log('세션 열기:', 'OK' if ok else '실패', msg)
+            return self.send(200, {'ok': ok, 'msg': msg})
+        if self.path == '/api/decide':
+            ok = HUB.decide(str(d.get('id')), d.get('decision'))
+            log('허용 요청:', d.get('decision'), '' if ok else '(이미 끝난 요청)')
+            return self.send(200, {'ok': ok})
+        if self.path == '/api/memo':
+            return self.api_memo(d)
+        if self.path == '/api/memo_open':
+            ok, msg = open_memo(expand(HUB.config['memo_dir']))
+            return self.send(200, {'ok': ok, 'msg': msg})
+        self.send(404, {'error': 'not found'})
+
+    def api_memo(self, d):
+        try:
+            ok, msg = save_memo(expand(HUB.config['memo_dir']), d)
+        except OSError as e:
+            ok, msg = False, 'PC에 저장 못 했어 (%s)' % (e.strerror or type(e).__name__)
+        log('메모:', d.get('kind'), 'OK' if ok else '실패 ' + msg)
+        self.send(200, {'ok': ok, 'msg': msg})
+
+    def gone(self):
+        """상대가 연결을 끊었는지."""
+        try:
+            r, _, _ = select.select([self.connection], [], [], 0)
+            return bool(r) and self.connection.recv(1, socket.MSG_PEEK) == b''
+        except OSError:
+            return True
+
+    def api_state(self, d):
+        have = d.get('v')
+        end = time.time() + 20
+        with HUB.cv:
+            HUB.polling += 1
+            HUB.last_poll = time.time()
+            try:
+                while HUB.version == have and time.time() < end:
+                    HUB.cv.wait(2)
+                    if self.gone():
+                        self.close_connection = True
+                        return
+                snap = HUB.snapshot()
+            finally:
+                HUB.polling -= 1
+            HUB.last_poll = time.time()
+        self.send(200, snap)
+
+    def api_press(self, d):
+        try:
+            pi, bi = d['page'], d['button']
+            assert type(pi) is int and type(bi) is int and pi >= 0 and bi >= 0
+            b = HUB.config['pages'][pi]['buttons'][bi]
+            assert b and b['label'] == d.get('label')  # 그새 설정이 바뀌었으면 엉뚱한 걸 누르지 않게
+        except (KeyError, IndexError, AssertionError, TypeError):
+            return self.send(200, {'ok': False, 'msg': '버튼이 바뀌었어, 다시 눌러줘'})
+        ok, msg = press(b)
+        log('버튼:', b['label'], 'OK' if ok else '실패 ' + msg)
+        self.send(200, {'ok': ok, 'msg': msg})
+
+    def hook(self, body):
+        want = 'Bearer ' + self.server.hook_key
+        if not self.peer().is_loopback or not hmac.compare_digest(
+                self.headers.get('Authorization', '').encode('utf-8', 'replace'), want.encode()):
+            return self.send(401, {'error': 'hook key'})
+        try:
+            d = json.loads(body)
+            assert isinstance(d, dict)
+        except (ValueError, AssertionError):
+            return self.send(400, {'error': 'json'})
+        if self.path == '/hook/event':
+            HUB.event(d)
+            return self.send(200, {})
+        if self.path == '/hook/permission':
+            dec = HUB.permission(d, lambda: not self.gone())
+            try:
+                self.send(200, {'decision': dec})
+            except OSError:
+                self.close_connection = True
+            return
+        self.send(404, {'error': 'not found'})
+
+
+class Server(ThreadingHTTPServer):
+    daemon_threads = True
+    allow_reuse_address = True
+
+    def handle_error(self, request, client_address):
+        e = sys.exc_info()[1]
+        if not isinstance(e, (ConnectionError, TimeoutError, socket.timeout)):
+            log('요청 처리 오류:', repr(e))
+
+
+# ---------------------------------------------------------------- 명령
+
+def lan_ips(conf):
+    out = []
+    try:
+        r = run_wait(['hostname', '-I'])
+        for a in r.stdout.decode().split():
+            try:
+                ip = ipaddress.ip_address(a)
+            except ValueError:
+                continue
+            if any(ip in n for n in conf['_allow']) and not ip.is_loopback:
+                out.append(a)
+    except (OSError, subprocess.SubprocessError):
+        pass
+    return out
+
+
+def print_qr(text):
+    try:
+        from qrcodegen import QrCode
+    except ImportError:
+        return
+    q = QrCode.encode_text(text, QrCode.Ecc.LOW)
+    n = q.get_size()
+    for y in range(-4, n + 4, 2):
+        line = ''
+        for x in range(-4, n + 4):
+            a, b = q.get_module(x, y), q.get_module(x, y + 1)
+            line += {(0, 0): '█', (0, 1): '▀', (1, 0): '▄', (1, 1): ' '}[(int(a), int(b))]
+        print('\033[97;40m' + line + '\033[0m')
+
+
+def pair(conf):
+    key = deck_key()
+    host = socket.gethostname().split('.')[0]
+    urls = ['http://%s.local:%d/#k=%s' % (host, conf['port'], key)]
+    urls += ['http://%s:%d/#k=%s' % (ip, conf['port'], key) for ip in lan_ips(conf)]
+    if len(urls) == 1:
+        print('주의: 이 PC 주소가 config.json의 allow 안에 없어. 아이패드가 못 들어와.\n')
+    print('아이패드 카메라로 찍어서 Safari로 열어. 이 QR이 열쇠라서 남한테 보여주지 마.\n')
+    print_qr(urls[0])
+    print('\n' + urls[0])
+    if len(urls) > 1:
+        print('\n위 주소가 안 열리면 이걸로 (PC의 IP가 바뀌면 다시 해야 함)\n')
+        for u in urls[1:]:
+            print_qr(u)
+            print('\n' + u)
+    print('\n연결 키를 직접 넣을 때: ' + ' '.join(key[i:i + 4] for i in range(0, 24, 4)))
+
+
+def show_sessions(conf, name):
+    rows = claude_jump.list_sessions()
+    if rows is None:
+        print('claude agents --json을 못 읽었어. 터미널에서 claude가 실행되는지 봐줘.')
+        return 1
+    mode = conf['session_open']
+    say = {'app': '클로드 앱', 'web': '브라우저', 'term': '터미널 창', None: '열 수 있는 창이 없음'}
+    print('클로드 앱: ' + ('링크를 받을 수 있음' if claude_jump.app_ready() else '없음 (claude:// 링크를 여는 프로그램이 등록 안 됨)'))
+    for w in claude_jump.app_windows():
+        print('앱 창: %s, 제목 "%s"' % (w[1], visible(w[3])[:80]))
+    if os.environ.get('XDG_SESSION_TYPE') == 'wayland':
+        print('주의: 이 PC는 Wayland라서 앱에 말하기가 안 돼. 로그인 화면에서 Xorg를 골라야 해')
+    clock = lambda t: time.strftime('%m-%d %H:%M', time.localtime(t))
+    print('\n켜져 있는 세션')
+    for r in rows:
+        cwd = str(r.get('cwd') or '')
+        talk = claude_jump.talk_of(r['sessionId'])
+        s = {'id': r['sessionId'], 'pid': r['pid'], 'raw': str(r.get('name') or ''), 'remote': claude_jump.remote_from_file(r['pid']),
+             'also': [talk['title'], talk['auto']] if talk else []}
+        s['name'] = claude_jump.label(talk, s['raw'], cwd)
+        if '/.claude-mem' in cwd or not talk or not talk['typed']:
+            print(' - %s: 버튼에 안 올림 (%s)' % (visible(s['raw']), '자동으로 도는 세션' if '/.claude-mem' in cwd or talk else '아직 한 말이 없음'))
+            continue
+        where = claude_jump.plan(s, mode)[0]
+        print(' - %s: 마지막으로 말한 때 %s, %s%s' % (visible(s['name']) or '이름 없음', clock(talk['typed']), say[where],
+                                             '' if s['remote'] else ' (리모트 꺼짐이거나, 플러그인이 있어야 알 수 있음)'))
+        if name and name in (s['name'], s['raw']):
+            ok, msg = claude_jump.go(s, mode, conf['app_links'])
+            print('   열어 봄: %s %s' % ('됐어' if ok else '안 됐어', msg))
+    room = max(p.get('sessions', 0) for p in conf['pages'])
+    live = {r['sessionId'] for r in rows}
+    print('\n버튼에 올라갈 세션 %d개, 마지막으로 말한 순서' % room)
+    for x in claude_jump.recent(room, live) if room else []:
+        print(' - %s  %s%s' % (clock(x['typed']), visible(x['name'])[:60], '' if x['id'] in live else '  (닫힘)'))
+    return 0
+
+
+# 새 메인에서 뺀 버튼. 나머지는 '작업'이나 '웹' 쪽 끝으로 옮김
+DROPPED = ('Claude 새로', '이어서', 'Claude 웹', '이전 탭', '다음 탭', 'BlueROV')
+TO_WORK = ('3D프린터', 'PC 잠금', '터미널')
+NEXT = '{"label": "다음 답할 세션", "icon": "bell", "color": "claude", "claude": "next"}'
+MAIN = [
+    '{"label": "Duet", "icon": "message-circle", "color": "claude", "run": ["bash", "-c", "if xdg-open \'claude://claude.ai/messages\'; then sleep 0.7; wmctrl -xa claude; else xdg-open \'https://claude.ai/messages\'; fi"]}',
+    '{"label": "말하기", "icon": "mic", "color": "claude", "claude": "talk"}',
+    '{"label": "1번", "color": "claude", "claude": "answer1"}',
+    '{"label": "2번", "color": "claude", "claude": "answer2"}',
+    '{"label": "3번", "color": "claude", "claude": "answer3"}',
+    '{"label": "4번", "color": "claude", "claude": "answer4"}',
+    '{"label": "작업 멈춤", "icon": "square", "color": "claude", "claude": "stop"}',
+    '{"label": "소리 작게", "icon": "volume-1", "color": "sound", "run": ["pactl", "set-sink-volume", "@DEFAULT_SINK@", "-5%"]}',
+    '{"label": "소리 크게", "icon": "volume-2", "color": "sound", "run": ["pactl", "set-sink-volume", "@DEFAULT_SINK@", "+5%"]}',
+    '{"label": "음소거", "icon": "volume-x", "color": "sound", "run": ["pactl", "set-sink-mute", "@DEFAULT_SINK@", "toggle"]}',
+    '{"label": "재생, 멈춤", "icon": "play", "color": "sound", "keys": "XF86AudioPlay"}',
+]
+
+
+def split_items(raw, start):
+    """raw[start]의 [ 또는 { 에서 짝이 맞는 끝까지. 바로 안쪽 {...} 덩어리들의 (시작, 끝)과 전체 끝."""
+    depth, i, items, begin = 0, start, [], None
+    while i < len(raw):
+        ch = raw[i]
+        if ch == '"':
+            i += 1
+            while raw[i] != '"':
+                i += 2 if raw[i] == '\\' else 1
+        elif raw.startswith('//', i) and not raw[raw.rfind('\n', 0, i) + 1:i].strip():
+            i = raw.find('\n', i)
+            if i < 0:
+                break
+        elif ch in '[{':
+            depth += 1
+            if depth == 2:
+                begin = i
+        elif ch in ']}':
+            depth -= 1
+            if depth == 1:
+                items.append((begin, i + 1))
+            if depth == 0:
+                return items, i + 1
+        i += 1
+    raise ConfigError('괄호 짝이 안 맞음')
+
+
+def strip_notes(t):
+    return '\n'.join('' if ln.lstrip().startswith('//') else ln for ln in t.split('\n'))
+
+
+def remake_main(raw):
+    """config.json 글자를 받아 메인 쪽만 새 배치로 바꾼 글자를 돌려줌. 이미 바꿨으면 None."""
+    m = re.search(r'^[^/\n]*"pages"\s*:\s*\[', raw, re.M)
+    if not m:
+        raise ConfigError('pages를 못 찾음')
+    pages, _ = split_items(raw, m.end() - 1)
+    info = [json.loads(strip_notes(raw[a:b])) for a, b in pages]
+    main_i = next((i for i, p in enumerate(info) if p.get('name') == '메인'), None)
+    if main_i is None:
+        raise ConfigError('"메인" 쪽을 못 찾음')
+    if info[main_i].get('sessions'):
+        return None
+
+    def buttons(i):
+        a, b = pages[i]
+        k = re.search(r'"buttons"\s*:\s*\[', raw[a:b])
+        s = a + k.end() - 1
+        items, end = split_items(raw, s)
+        return s, end, [raw[x:y] for x, y in items]
+
+    a, b = pages[main_i]
+    old = {json.loads(strip_notes(t))['label']: t for t in buttons(main_i)[2] if json.loads(strip_notes(t))}
+    fresh = [old.pop(json.loads(t)['label'], t) for t in MAIN]   # 네가 고쳐 둔 버튼은 고친 그대로
+    moved = [t for k, t in old.items() if k not in DROPPED]
+    row = ',\n        '
+    page = ('{\n      "name": "메인",\n      // 앞 9칸은 최근에 쓴 클로드 세션 버튼, 열 번째 칸부터 아래 버튼\n      "sessions": 9,\n      "buttons": [\n        '
+            + fresh[0] + ',\n\n        ' + row.join(fresh[1:6]) + ',\n\n        ' + row.join(fresh[6:]) + '\n      ]\n    }')
+    edits = [(a, b, page)]
+    rest = []
+    label = lambda t: json.loads(strip_notes(t))['label']
+    for name, items in (('작업', [NEXT] + [t for t in moved if label(t) in TO_WORK]), ('웹', [t for t in moved if label(t) not in TO_WORK])):
+        i = next((i for i, p in enumerate(info) if p.get('name') == name), None)
+        if not items:
+            continue
+        if i is None or len(info[i]['buttons']) + len(items) > 20:
+            rest += items
+            continue
+        s, end, _ = buttons(i)
+        tail = end - 1
+        while raw[tail - 1] in ' \t\r\n':
+            tail -= 1
+        edits.append((tail, tail, (',' if info[i]['buttons'] else '') + '\n\n        ' + row.join(items)))
+    if rest:
+        edits.append((pages[-1][1], pages[-1][1], ',\n    {\n      "name": "더 보기",\n      "buttons": [\n        %s\n      ]\n    }' % row.join(rest)))
+    for x, y, t in sorted(edits, reverse=True):
+        raw = raw[:x] + t + raw[y:]
+    return raw
+
+
+def new_main():
+    with open(CONF, encoding='utf-8') as f:
+        raw = f.read()
+    try:
+        out = remake_main(raw)
+    except (ConfigError, KeyError, ValueError, AttributeError, IndexError) as e:
+        print('못 바꿨어. config.json은 그대로야:', e)
+        return 1
+    if out is None:
+        print('메인 페이지가 이미 새 배치야. 바꾼 것 없음.')
+        return 0
+    tmp = CONF + '.new'
+    with open(tmp, 'w', encoding='utf-8') as f:
+        f.write(out)
+    try:
+        load_config(tmp)
+    except ConfigError as e:
+        os.unlink(tmp)
+        print('못 바꿨어. config.json은 그대로야:', e)
+        return 1
+    keep = CONF + time.strftime('.before-%Y%m%d-%H%M%S')
+    shutil.copy2(CONF, keep)
+    os.replace(tmp, CONF)
+    print('메인 페이지를 새 배치로 바꿨어. 전 설정은 %s에 남겨 뒀어.' % os.path.basename(keep))
+    return 0
+
+
+def main():
+    cmd = sys.argv[1] if len(sys.argv) > 1 else 'serve'
+    if cmd == 'newkey':
+        write_secret('deck.key', new_deck_key())
+        print('새 키를 만들었어. 서버를 다시 켜고 deck.py pair로 다시 연결해.')
+        return 0
+    try:
+        conf = load_config()
+    except (ConfigError, OSError) as e:
+        print('config.json 오류:', e)
+        return 1
+    if cmd == 'check':
+        print('문제 없음. %d쪽, 버튼 %d개' % (len(conf['pages']), conf['_count']))
+        for p in conf['pages']:
+            for b in p['buttons']:
+                if b and missing_program(b):
+                    print(' - %s: %s 없음' % (b['label'], missing_program(b)))
+        return 0
+    if cmd == 'sessions':
+        return show_sessions(conf, sys.argv[2] if len(sys.argv) > 2 else None)
+    if cmd == 'newmain':
+        return new_main()
+    if cmd == 'pair':
+        pair(conf)
+        return 0
+    if cmd != 'serve':
+        print(__doc__)
+        return 1
+    HUB.reload_config(True)
+    srv = Server(('0.0.0.0', conf['port']), Handler)
+    srv.deck_key, srv.hook_key = deck_key(), hook_key()
+    signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
+    threading.Thread(target=background, daemon=True).start()
+    log('켜짐. 포트 %d, 허용 네트워크 %s' % (conf['port'], ', '.join(map(str, conf['_allow'])) or '이 PC만'))
+    log('아이패드 연결: python3 deck.py pair')
+    try:
+        srv.serve_forever()
+    except KeyboardInterrupt:
+        pass
+    finally:
+        HUB.hush()   # 받아쓰기 키를 누른 채로 끝나지 않게
+    return 0
+
+
+if __name__ == '__main__':
+    sys.exit(main())
