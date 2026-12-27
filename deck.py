@@ -64,6 +64,9 @@ STATIC = {
     '/icon.png': ('icon.png', 'image/png'),
     '/awake.mp4': ('awake.mp4', 'video/mp4'),
 }
+# 버튼에 "icon": "logo:이름"으로 쓰는 그림. web/logos/이름.png
+if os.path.isdir(os.path.join(WEB, 'logos')):
+    STATIC.update({'/logos/' + f: ('logos/' + f, 'image/png') for f in os.listdir(os.path.join(WEB, 'logos')) if f.endswith('.png')})
 ACTIONS = ('url', 'view', 'keys', 'run', 'focus', 'claude', 'show')
 CAL_WEB = 'https://calendar.google.com'
 MAIL_WEB = 'https://outlook.office.com/mail/'

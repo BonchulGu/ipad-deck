@@ -62,7 +62,7 @@ function unseal(r) {
 
 /* ---- 화면 ---- */
 let S = { v: -1, sessions: [], requests: [], pages: [], stats: {} };
-let icons = {}, page = Number(store.get('deck-page')) || 0, got = Date.now(), drawnPages = '', askId = null, askTimer = 0, toastTimer = 0, memo = store.get('deck-mode') === 'memo', calTemp = false, askOpen = false, build = '';
+let icons = {}, page = Number(store.get('deck-page')) || 0, got = Date.now(), drawnPages = '', askId = null, askTimer = 0, toastTimer = 0, memo = false, calTemp = false, askOpen = false, build = '';
 const STATE = { ask: '답변 필요', working: '작업 중', done: '확인 안 함', error: '오류로 멈춤', idle: '쉬는 중', closed: '닫힘', link: '상태 모름' };
 
 function toast(msg, stay) {
@@ -135,7 +135,12 @@ function lines(box, list) {
 $('usage').onclick = $('stats').onclick = () => { $('use-box').hidden = false; drawTop(); };
 $('use-close').onclick = () => { $('use-box').hidden = true; }; $('use-box').onclick = e => { if (e.target === $('use-box')) $('use-box').hidden = true; };
 
+const LOGOS = {};
 function icon(name) {
+  if (/^logo:[a-z]+$/.test(name)) {   // 진짜 로고 그림. 다시 그릴 때마다 새로 받지 않게 같은 그림을 옮겨 씀
+    let m = LOGOS[name]; if (m && !m.isConnected) return m;
+    m = LOGOS[name] = el('img'); m.decoding = 'sync'; m.alt = ''; m.draggable = false; m.src = '/logos/' + name.slice(5) + '.png'; return m;
+  }
   const NS = 'http://www.w3.org/2000/svg', svg = document.createElementNS(NS, 'svg');
   for (const [k, v] of Object.entries({ viewBox: '0 0 24 24', fill: 'none', stroke: 'currentColor', 'stroke-width': '1.75', 'stroke-linecap': 'round', 'stroke-linejoin': 'round', 'aria-hidden': 'true' })) svg.setAttribute(k, v);
   svg.innerHTML = icons[name] || icons.square || ''; return svg;
@@ -172,7 +177,7 @@ function drawKeys(force) {
     if (q.mail && S.unread) { b.append(el('i', '', S.unread > 99 ? '99+' : String(S.unread))); b.classList.add('unread'); if (S.fresh) b.classList.add('fresh'); }
     t.append(b);
   });
-  const m = tab('메모', 'pencil', memo, () => setMemo(true)); m.classList.add('memo'); t.append(m); showWide(); showCal(); showMail();
+  showWide();   // 메모 탭은 일단 뺌. 되살리려면 여기에 tab('메모', 'pencil', memo, () => setMemo(true))를 붙임 showCal(); showMail();
 }
 function tab(name, pic, on, fn) { const b = el('button'); b.append(icon(pic), el('span', '', name)); if (on) b.setAttribute('aria-current', 'page'); b.onclick = fn; return b; }
 function showWide() { $('grid').hidden = memo || calOn() || mailOn(); }

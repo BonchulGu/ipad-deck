@@ -51,6 +51,7 @@ button.card:active { background: var(--key-down); }
 .key { --c: var(--pc); display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 9px; min-width: 0; padding: 8px 6px;
   background: var(--key); border-radius: 16px; box-shadow: inset 0 1px 0 rgba(255,255,255,.05); font-size: 16px; font-weight: 600; text-align: center; }
 .key svg { width: 36px; height: 36px; color: var(--c); flex: none; }
+.key img { height: 52px; width: auto; max-width: 100%; flex: none; pointer-events: none; } .key.off img { opacity: .35; }
 .key span { max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .key.claude { --c: var(--claude); } .key.web { --c: var(--web); } .key.lab { --c: var(--lab); } .key.sound { --c: var(--sound); }
 .key.down { background: var(--key-down); transform: scale(.97); }
