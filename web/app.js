@@ -87,36 +87,53 @@ function show(e, on) { if (e.hidden === on) e.hidden = !on; }
 function drawClock() {
   const d = new Date();
   put($('time'), String(d.getHours()).padStart(2, '0') + ':' + String(d.getMinutes()).padStart(2, '0'));
-  put($('date'), (d.getMonth() + 1) + '/' + d.getDate() + ' ' + '일월화수목금토'[d.getDay()]);
+  put($('date'), (d.getMonth() + 1) + '월 ' + d.getDate() + '일 ' + '일월화수목금토'[d.getDay()] + '요일');
 }
 
 let pcWas = '';
 function drawPc() {
   const p = S.pc; $('pc').hidden = !p; if (!p) { pcWas = ''; return; }
-  for (const m of ['here', 'win', 'auto']) { const b = $('pc-' + m); b.setAttribute('aria-pressed', String(p.mode === m)); b.className = (p.now === m ? 'now' : '') + (m === 'win' && !p.up ? ' off' : ''); }
+  for (const m of ['here', 'win', 'auto']) { const b = $('pc-' + m), v = String(p.mode === m); if (b.getAttribute('aria-pressed') !== v) b.setAttribute('aria-pressed', v); look(b, (p.now === m ? 'now' : '') + (m === 'win' && !p.up ? ' off' : '')); }
   const now = p.now + p.mode; if (pcWas && pcWas !== now) toast(p.now === 'win' ? (p.up ? '이제 윈도우에서 눌려' : '윈도우 PC가 안 붙어 있어') : '이제 리눅스에서 눌려'); pcWas = now;
 }
-for (const m of ['here', 'win', 'auto']) $('pc-' + m).onclick = async () => { try { await call('/api/pc', { mode: m }); } catch (e) { toast('PC에 안 닿았어'); } };
+for (const m of ['here', 'win', 'auto']) $('pc-' + m).onclick = async () => { try { await call('/api/pc', { mode: m === 'auto' && S.pc && S.pc.mode === 'auto' ? S.pc.now : m });   // 켜진 자동을 누르면 지금 PC로 고정
+    } catch (e) { toast('PC에 안 닿았어'); } };
 const onPc = () => S.pc ? { pc: S.pc.now } : {};   // 화면에 보이는 PC를 같이 보냄. 누르는 순간 자동으로 바뀌어도 보던 PC에서 눌림
 
-let usageWas = '', statsWas = '';
+const asking = () => S.sessions.filter(s => s.state === 'ask').sort((p, q) => q.since - p.since);   // 오래 기다린 것부터
+let usageWas = '';
 function drawTop() {
   drawPc();
-  const past = (Date.now() - got) / 1000, asks = S.sessions.filter(s => s.state === 'ask'), w = $('wait'), a = asks.sort((p, q) => q.since - p.since)[0];
-  show(w, !!a);
-  if (a) { put(w.children[1], a.name || '이름 없음'); put(w.children[2], '답변 필요 ' + since(a.since + past, true) + (asks.length > 1 ? ', 모두 ' + asks.length + '개' : a.detail ? ', ' + a.detail : '')); w.dataset.id = a.id; }
+  const past = (Date.now() - got) / 1000;
   document.querySelectorAll('#grid .ses').forEach(k => { const s = (S.slots || [])[k.dataset.slot]; if (s) put(k.querySelector('em span'), s.since == null ? '' : since(s.since + past, s.state === 'ask' || s.state === 'working')); });
-  const u = S.usage || {}, now = got / 1000 + past + (S.now - got / 1000), rows = (u.rows || []).filter(x => !x.reset || x.reset > now).slice(0, 5), old = u.at && now - u.at > 900;
-  const list = rows.map((x, i) => [x.name === '이번 주 전체' ? '1주' : x.name.replace('이번 주 ', ''), x.used, old && !i ? ago(now - u.at) + ' 전 값' : x.reset ? resets(x.reset, now).replace(/^\d+\/\d+ /, '') : '']), us = $('usage'), same = JSON.stringify(list);
-  if (same !== usageWas) { usageWas = same; show(us, !!rows.length); us.replaceChildren(...list.map(([n, v, t]) => meter(n, v, v >= 80, t))); }
-  const st = S.stats || {}, ls = [['CPU', st.cpu], ['메모리', st.ram], ['GPU' + (st.temp != null ? ' ' + st.temp + '°' : ''), st.gpu]].filter(x => x[1] != null), had = JSON.stringify(ls);
-  if (had !== statsWas) { statsWas = had; $('stats').replaceChildren(...ls.map(([n, v]) => meter(n, v, v >= 90))); }
+  const u = S.usage || {}, now = S.now ? S.now + past : Date.now() / 1000, rows = (u.rows || []).filter(x => !x.reset || x.reset > now), late = u.at ? now - u.at : 0, us = $('usage');
+  const list = rows.slice(0, 4).map((x, i) => [(i ? '' : '클로드 ') + short(x.name), Math.round(x.used)]), same = JSON.stringify(list);
+  if (same !== usageWas) { usageWas = same; show(us, !!list.length); us.replaceChildren(...list.map(x => ring(...x))); }
+  look(us, 'card' + (list.length > 3 ? ' four' : '') + (late > 3600 ? ' old' : ''));   // 한 시간 넘은 값은 흐리게
+  const st = S.stats || {}, ls = [['CPU', st.cpu], ['메모리', st.ram], ['GPU', st.gpu]].filter(x => x[1] != null);
+  lines($('stats'), ls.map(x => [...x, x[1] >= 90]));
+  if ($('use-box').hidden) return;
+  put($('use-note'), !rows.length ? '아직 읽은 값이 없어.' : late > 900 ? ago(late) + ' 전 값이야. Claude Code 상태줄이 떠 있어야 새로 고쳐져.' : '오른쪽은 다시 채워지는 때야.');
+  lines($('use-list'), rows.map(x => [x.name, Math.round(x.used), x.used >= 80, x.reset ? resets(x.reset, now) : '']));
+  lines($('use-stats'), ls.map(x => [...x, x[1] >= 90, x[0] === 'GPU' && st.temp != null ? st.temp + '°' : '']));
 }
-function meter(name, v, hot, more) {
-  const d = el('div', hot ? 'hot' : ''), bar = el('div', 'bar'), f = el('u'); f.style.width = Math.min(100, v) + '%'; bar.append(f);
-  d.append(el('dt', '', name), el('dd', '', v + '%'), bar); if (more != null) d.append(el('small', '', more)); return d;
+function short(n) { return n === '이번 주 전체' ? '주간' : n.replace('이번 주 ', ''); }
+function ring(name, v) {
+  const d = el('div', 'ring' + (v >= 80 ? ' hot' : '')), b = el('b', '', String(v)), len = 2 * Math.PI * 36.5; b.append(el('small', '', '%'));
+  d.innerHTML = '<svg viewBox="0 0 82 82" fill="none" stroke-width="9" stroke-linecap="round" aria-hidden="true"><circle cx="41" cy="41" r="36.5" stroke="#2f3a42"/>' + (v > 0 ? '<circle cx="41" cy="41" r="36.5" transform="rotate(-90 41 41)" stroke="' + (v >= 80 ? '#ffb224' : '#e08a66') + '" stroke-dasharray="' + (len * Math.min(100, v) / 100).toFixed(1) + ' ' + len.toFixed(1) + '"/>' : '') + '</svg>';
+  d.append(b, el('span', '', name)); return d;
 }
-$('wait').onclick = () => jump($('wait'), $('wait').dataset.id);
+// 줄마다 이름, 막대, 숫자. 있는 줄은 바뀐 데만 고침
+function lines(box, list) {
+  while (box.children.length > list.length) box.lastChild.remove();
+  list.forEach(([n, v, hot, more], i) => {
+    let d = box.children[i]; if (!d) { d = el(box.tagName === 'UL' ? 'li' : 'div', 'line'); const m = el('em'); m.append(el('u')); d.append(el('span'), m, el('b')); if (more != null) d.append(el('small')); box.append(d); }
+    put(d.children[0], n); put(d.children[2], v + '%'); look(d, 'line' + (hot ? ' hot' : '')); if (more != null) put(d.children[3], more);
+    const w = Math.min(100, v) + '%', f = d.children[1].firstChild; if (f.style.width !== w) f.style.width = w;
+  });
+}
+$('usage').onclick = $('stats').onclick = () => { $('use-box').hidden = false; drawTop(); };
+$('use-close').onclick = () => { $('use-box').hidden = true; }; $('use-box').onclick = e => { if (e.target === $('use-box')) $('use-box').hidden = true; };
 
 function icon(name) {
   const NS = 'http://www.w3.org/2000/svg', svg = document.createElementNS(NS, 'svg');
@@ -125,7 +142,7 @@ function icon(name) {
 }
 
 function drawKeys(force) {
-  const now = JSON.stringify([S.pages, page, memo, calTemp, S.unread, S.fresh, (S.slots || []).map(s => s && [s.id, s.name, s.state, s.sel, s.pc]), S.answer]);
+  const now = JSON.stringify([S.pages, page, memo, calTemp, S.unread, S.fresh, asking().length, (S.slots || []).map(s => s && [s.id, s.name, s.state, s.sel, s.pc]), S.answer]);
   if (!force && now === drawnPages) return;
   drawnPages = now; if (S.pages.length && page >= S.pages.length) page = 0;
   const g = $('grid'), t = $('tabs'), p = S.pages[page] || { buttons: [] }; g.textContent = ''; t.textContent = '';
@@ -148,8 +165,10 @@ function drawKeys(force) {
     if (b.missing || b.no) k.append(el('small', '', b.no || b.missing + ' 없음'));
     wire(k, () => tap(k, i, b)); g.append(k);
   }
+  const asks = asking().length, home = S.pages.findIndex(q => q.sessions);   // 답 기다리는 세션 수는 세션 버튼이 있는 탭에
   S.pages.forEach((q, i) => {
-    const on = i === page && !memo && !calTemp, b = tab(q.name, icons[q.icon] ? q.icon : q.mail ? 'mail' : q.calendar ? 'calendar-days' : q.sessions ? 'house' : q.name === '웹' ? 'globe' : 'app-window', on, () => goPage(i));
+    const on = i === page && !memo && !calTemp, b = tab(q.name, icons[q.icon] ? q.icon : q.mail ? 'mail' : q.calendar ? 'calendar-days' : q.sessions ? 'house' : q.name === '웹' ? 'globe' : 'app-window', on, () => { const a = asking()[0]; if (i === home && a && page === i && !memo && !calTemp) jump(b, a.id); else goPage(i); });   // 메인에서 한 번 더 누르면 오래 기다린 세션으로
+    if (i === home && asks) { b.append(el('i', 'asks', String(asks))); if (!on) b.classList.add('call'); }
     if (q.mail && S.unread) { b.append(el('i', '', S.unread > 99 ? '99+' : String(S.unread))); b.classList.add('unread'); if (S.fresh) b.classList.add('fresh'); }
     t.append(b);
   });
@@ -409,7 +428,7 @@ function tickAwake() {
 }
 function drawAwake() {
   const left = Math.ceil((AW.until - Date.now()) / 60000), on = awakeWant(), t = AW.mode === 'auto' ? '사람 있으면 켜둠' : AW.mode === 'until' ? '켜둠 ' + (left > 59 ? Math.floor(left / 60) + '시간 ' : '') + left % 60 + '분 더' : AW.mode === 'always' ? '화면 계속 켜둠' : '화면 켜두기 꺼짐';
-  put($('awake'), on && !filmOk ? '화면을 한 번 눌러줘' : t); look($('awake'), AW.mode === 'none' ? '' : on && filmOk ? 'on' : 'wait');
+  put($('awake'), on && !filmOk ? '화면을 한 번 눌러줘' : t); look($('awake'), AW.mode === 'none' ? '' : on && filmOk ? 'on' : 'wait'); look($('clock'), on && !filmOk ? 'card need' : 'card');
 }
 function pick(id, list, now, fn) { const g = $(id); g.textContent = ''; for (const [v, t] of list) { const b = el('button', '', t); b.setAttribute('aria-pressed', String(v === now)); b.onclick = () => { fn(v); saveAwake(); tickAwake(); drawAwakeBox(); }; g.append(b); } }
 function drawAwakeBox() {
@@ -420,7 +439,7 @@ function drawAwakeBox() {
   $('awake-auto').hidden = AW.mode !== 'auto';
   $('awake-say').textContent = AW.mode === 'auto' ? '아이패드를 만지거나, 이 PC를 쓰거나, Claude한테 말하면 사람이 있는 걸로 봐. 놓은 뒤에는 아이패드의 자동 잠금 시간대로 꺼져.' : AW.mode === 'none' ? '아이패드에 정해 둔 자동 잠금 시간대로 꺼져.' : '시간이 지나거나 바꿀 때까지 화면이 안 꺼져.';
 }
-$('awake').onclick = () => { drawAwakeBox(); $('awake-box').hidden = false; }; $('awake-close').onclick = () => { $('awake-box').hidden = true; };
+$('clock').onclick = () => { drawAwakeBox(); $('awake-box').hidden = false; }; $('awake-close').onclick = () => { $('awake-box').hidden = true; };
 $('awake-box').onclick = e => { if (e.target === $('awake-box')) $('awake-box').hidden = true; };
 // 아이패드를 다시 켜면 사람이 온 것. 바로 다시 붙잡고, 안 되면 다음에 누를 때 붙잡음
 document.addEventListener('visibilitychange', () => { if (document.hidden) return; touched = Date.now(); tickAwake(); });

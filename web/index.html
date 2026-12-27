@@ -15,11 +15,10 @@
 </head>
 <body>
 <header id="top">
-  <div id="clock"><b id="time">--:--</b><span id="date"></span><button id="awake"></button></div>
-  <div id="pc" class="pick" role="group" aria-label="버튼이 눌릴 PC" hidden><button id="pc-here">리눅스</button><button id="pc-win">윈도우</button><button id="pc-auto">자동</button></div>
-  <div id="wait-room"><button id="wait" hidden><i></i><b></b><span></span></button></div>
-  <div id="usage" hidden></div>
-  <dl id="stats"></dl>
+  <button id="clock" class="card"><b id="time">--:--</b><span id="date"></span><em id="awake"></em></button>
+  <div id="pc" class="card" role="group" aria-label="버튼이 눌릴 PC" hidden><button id="pc-here"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m4 17 6-6-6-6"/><path d="M12 19h8"/></svg><b>리눅스</b></button><button id="pc-win"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="3" width="8" height="8" rx="1.5"/><rect x="13" y="3" width="8" height="8" rx="1.5"/><rect x="3" y="13" width="8" height="8" rx="1.5"/><rect x="13" y="13" width="8" height="8" rx="1.5"/></svg><b>윈도우</b></button><button id="pc-auto"><i></i><span>자동으로 바꾸기</span></button></div>
+  <button id="usage" class="card" aria-label="클로드 사용량" hidden></button>
+  <button id="stats" class="card" aria-label="PC 사용량"></button>
 </header>
 <main id="main">
   <div id="grid"></div>
@@ -94,6 +93,16 @@
       <div class="pick" id="awake-off"></div>
     </div>
     <button id="awake-close">닫기</button>
+  </div>
+</section>
+<section id="use-box" hidden>
+  <div role="dialog" aria-label="사용량">
+    <h1>클로드 사용량</h1>
+    <p id="use-note"></p>
+    <ul id="use-list"></ul>
+    <h1 id="use-pc">PC 사용량</h1>
+    <ul id="use-stats"></ul>
+    <button id="use-close">닫기</button>
   </div>
 </section>
 <button id="news" hidden><i></i><b></b><span></span></button>
