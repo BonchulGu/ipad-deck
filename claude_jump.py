@@ -81,11 +81,16 @@ def stamp(v):
         return 0.0
 
 
-def by_person(d):
-    """이 줄이 사람이 직접 한 말이나 대답이면 (시각, 글). 도구 결과, 알림, 예약 실행, 다른 프로그램이 시킨 건 None."""
+def by_person(d, rc=False):
+    """이 줄이 사람이 직접 한 말이나 대답이면 (시각, 글). 도구 결과, 알림, 예약 실행, 다른 프로그램이 시킨 건 None.
+    rc는 claude remote-control로 켠 세션. 앱에서 사람이 친 말도 기록에는 프로그램이 시킨 것(sdk)처럼 남아서 따로 봄."""
     if d.get('type') != 'user' or d.get('isSidechain') or d.get('isMeta') or d.get('isCompactSummary'):
         return None
-    if str(d.get('entrypoint') or '').startswith('sdk') or '/.claude-mem' in str(d.get('cwd') or ''):
+    if '/.claude-mem' in str(d.get('cwd') or ''):
+        return None
+    o = d.get('origin')
+    human = 'human' in ((o or {}).get('kind') if isinstance(o, dict) else None, d.get('turnOrigin'))
+    if not human and not rc and str(d.get('entrypoint') or '').startswith('sdk'):
         return None
     c = (d.get('message') or {}).get('content')
     parts = c if isinstance(c, list) else [{'type': 'text', 'text': str(c or '')}]
@@ -96,9 +101,8 @@ def by_person(d):
     if d.get('rowSource') == 'harness':
         return None
     say = ' '.join(str(x.get('text') or '') for x in parts if isinstance(x, dict) and x.get('type') == 'text').strip()
-    o = d.get('origin')
-    if isinstance(o, dict) and o.get('kind'):
-        if 'human' not in (o['kind'], d.get('turnOrigin')):
+    if isinstance(o, dict) and o.get('kind') or d.get('turnOrigin') not in (None, 'sdk'):
+        if not human:
             return None
     elif (say.startswith('<') and not say.startswith('<command-')) or say.startswith(('[Request interrupted', 'Caveat:')):
         return None   # 누가 보냈는지 안 적던 옛 버전의 기록
@@ -108,7 +112,7 @@ def by_person(d):
     return stamp(d.get('timestamp')), say
 
 
-def scan(lines, info):
+def scan(lines, info, rc=False):
     """새로 읽은 줄들에서 이름, 폴더, 마지막으로 사람이 말한 때를 고침."""
     for ln in lines:
         if not any(k in ln for k in (b'"custom-title"', b'"ai-title"', b'"type":"user"', b'"type": "user"')):
@@ -124,17 +128,17 @@ def scan(lines, info):
             info['auto'] = str(d.get('aiTitle') or '') or info['auto']
         elif t == 'user':
             info['cwd'] = info['cwd'] or str(d.get('cwd') or '')
-            got = by_person(d)
+            got = by_person(d, rc)
             if got and got[0] >= info['typed']:
                 info['typed'], info['mark'] = got[0], str(d.get('uuid') or '')
                 if got[1]:
                     info['said'] = got[1][:200]
 
 
-def read_talk(path):
+def read_talk(path, rc=False):
     """대화 파일 하나를 끝에서부터, 사람이 한 말이 나올 때까지만 읽음."""
     size = os.path.getsize(path)
-    old = SEEN.get(path)
+    old = SEEN.get((path, rc))
     if old and old[0] == size:
         return old[1]
     if old and old[0] < size and old[1]['typed']:
@@ -143,12 +147,12 @@ def read_talk(path):
             f.seek(old[0])
             data = f.read()
         whole = data.rfind(b'\n') + 1   # 쓰는 중인 마지막 줄은 다음에
-        scan(data[:whole].split(b'\n'), info)
-        SEEN[path] = (old[0] + whole, info)
+        scan(data[:whole].split(b'\n'), info, rc)
+        SEEN[path, rc] = (old[0] + whole, info)
         return info
     info = {'title': '', 'auto': '', 'cwd': '', 'typed': 0.0, 'mark': '', 'said': ''}
     with open(path, 'rb') as f:
-        scan(f.read(65536).split(b'\n')[:-1] if size > 65536 else [], info)
+        scan(f.read(65536).split(b'\n')[:-1] if size > 65536 else [], info, rc)
         first = dict(info)
         end, rest = size, b''
         tail = 0
@@ -160,7 +164,7 @@ def read_talk(path):
                 tail = start + data.rfind(b'\n') + 1
             cut = 0 if start == 0 else data.find(b'\n') + 1
             got = dict(info, typed=0.0, mark='', said='', title='', auto='')
-            scan(data[cut:].split(b'\n'), got)
+            scan(data[cut:].split(b'\n'), got, rc)
             for k in ('title', 'auto', 'said'):   # 뒤에서부터 읽으니 먼저 나온 게 최신
                 info[k] = (info[k] if end < size else '') or got[k] or (info[k] if end < size else first[k])
             info['cwd'] = info['cwd'] or got['cwd']
@@ -169,17 +173,17 @@ def read_talk(path):
                 break
             info['typed'], info['mark'] = 0.0, ''
             rest, end = data[:cut], start
-    SEEN[path] = (tail, info)
+    SEEN[path, rc] = (tail, info)
     return info
 
 
-def talk_of(sid):
+def talk_of(sid, rc=False):
     """세션 번호로 대화 정보. 아직 아무 말도 안 했으면 None."""
     if not UUID.match(str(sid)):
         return None
     for p in glob.glob(os.path.join(claude_dir(), 'projects', '*', sid + '.jsonl')):
         try:
-            return read_talk(p)
+            return read_talk(p, bool(rc))
         except OSError:
             pass
     return None
@@ -373,9 +377,8 @@ def looking_at(sessions):
     w = next((x for x in windows() if x[0] == now), None) if now else None
     if not w:
         return None
-    if APP_CLASS.match(w[1]):   # 앱이 창 제목에 세션 이름을 적어 두면 알 수 있음
-        hits = [s['id'] for s in sessions if s.get('name') and w[3].split(' - ')[0].strip() == s['name']]
-        return hits[0] if len(hits) == 1 else None
+    if APP_CLASS.match(w[1]):   # 앱 창 제목은 늘 "Claude"라 어느 세션인지 모름
+        return None
     title, hits = re.sub(r'^\W+\s*', '', w[3]).strip(), []
     for s in sessions:
         if not s.get('pid'):
@@ -631,6 +634,8 @@ def go(s, mode='app', links=None):
     links = dict(LINKS, **(links or {}))
     if s.get('closed'):
         return go_closed(s, mode, links)
+    if s.get('host') and not s.get('remote'):
+        return False, '%s에서 이 세션의 리모트를 켜야 열 수 있어' % s['host']
     where, ref = plan(s, mode)
     note = ''
     if where == 'app':
