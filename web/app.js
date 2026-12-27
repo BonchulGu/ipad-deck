@@ -177,7 +177,8 @@ function drawKeys(force) {
     if (q.mail && S.unread) { b.append(el('i', '', S.unread > 99 ? '99+' : String(S.unread))); b.classList.add('unread'); if (S.fresh) b.classList.add('fresh'); }
     t.append(b);
   });
-  showWide();   // 메모 탭은 일단 뺌. 되살리려면 여기에 tab('메모', 'pencil', memo, () => setMemo(true))를 붙임 showCal(); showMail();
+  // 메모 탭은 일단 뺌. 되살리려면 여기에 tab('메모', 'pencil', memo, () => setMemo(true))를 붙임
+  showWide(); showCal(); showMail();
 }
 function tab(name, pic, on, fn) { const b = el('button'); b.append(icon(pic), el('span', '', name)); if (on) b.setAttribute('aria-current', 'page'); b.onclick = fn; return b; }
 function showWide() { $('grid').hidden = memo || calOn() || mailOn(); }
