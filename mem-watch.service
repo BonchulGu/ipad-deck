@@ -1,0 +1,12 @@
+[Unit]
+Description=메모리가 모자라기 전에 알림
+PartOf=graphical-session.target
+After=graphical-session.target
+
+[Service]
+ExecStart=%h/.local/bin/ipad-deck-mem
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=graphical-session.target

@@ -68,6 +68,7 @@ STATIC = {
 if os.path.isdir(os.path.join(WEB, 'logos')):
     STATIC.update({'/logos/' + f: ('logos/' + f, 'image/png') for f in os.listdir(os.path.join(WEB, 'logos')) if f.endswith('.png')})
 ACTIONS = ('url', 'view', 'keys', 'run', 'focus', 'claude', 'show')
+MEM_ALERT = os.path.join(STATE_DIR, 'mem_alert.json')
 CAL_WEB = 'https://calendar.google.com'
 MAIL_WEB = 'https://outlook.office.com/mail/'
 CLAUDE_DO = ('next', 'talk', 'stop', 'answer1', 'answer2', 'answer3', 'answer4')
@@ -516,6 +517,8 @@ class Hub:
         self.poll_ok = None
         self.slots = []          # 세션 버튼 자리. 자리마다 세션 번호
         self.closed = {}         # 최근에 쓰고 닫은 세션
+        self.settle = 0.0        # 켠 뒤 자리를 처음 정한 때. 다른 컴퓨터까지 모여 한 번 다시 세우고 나면 None
+        self.mem, self.mem_at = None, 0   # ipad-deck-mem이 남긴 메모리 경고
         self.used = {}
         self.talking = None      # 앱에 말하는 중이면 (누르고 있는 키, 저절로 뗄 때)
         self.talk_lock = threading.Lock()
@@ -633,6 +636,23 @@ class Hub:
                     json.dumps({k: dict(s, seen=0) for k, s in json.loads(before).items()}, sort_keys=True, default=str):
                 self.bump()
 
+    def read_mem(self):
+        """ipad-deck-mem이 남긴 메모리 경고. 풀리면 파일이 없어짐."""
+        try:
+            at = os.stat(MEM_ALERT).st_mtime_ns
+            if at == self.mem_at:
+                return
+            with open(MEM_ALERT, encoding='utf-8') as f:
+                d = json.load(f)
+            m = {'id': str(at), 'hard': d['level'] > 1, 'title': visible(str(d['title']))[:80], 'text': visible(str(d['text']))[:160]}
+        except (OSError, ValueError, KeyError, TypeError):
+            at, m = 0, None
+        with self.cv:
+            self.mem_at = at
+            if m != self.mem:
+                self.mem = m
+                self.bump()
+
     def far_lost(self, host, why):
         with self.cv:
             if (self.far.get(host) or {}).get('why') != why:
@@ -733,6 +753,10 @@ class Hub:
             shut.update(alone)
             order = sorted(when, key=lambda k: (-when[k], k))
             top = order[:room]
+            if self.settle is not None:   # 늦게 붙는 컴퓨터의 세션이 끝자리로 밀리지 않게, 다 모이거나 15초가 지나면 한 번만 순서대로 다시 세움
+                self.settle = self.settle or time.time()
+                if {str(m['name']).strip() for m in (self.config or {}).get('machines', [])} <= set(self.far) or time.time() - self.settle > 15:
+                    self.slots, self.settle = [], None
             slots = [k if k in top else None for k in self.slots[:room]]
             new = [k for k in top if k not in slots]
             for i in range(room):
@@ -1278,7 +1302,7 @@ class Hub:
             pages.append({'name': p.get('name', str(pi + 1)), 'buttons': bs, 'sessions': p.get('sessions', 0), 'first': first, 'calendar': bool(p.get('calendar')), 'mail': bool(p.get('mail')), 'icon': str(p.get('icon') or '')})
             first += p.get('sessions', 0)
         news = {k: v for k, v in self.news.items() if k != 'until'} if self.news and self.news['until'] > now else None
-        return {'v': self.version, 'now': now, 'fresh': self.mail_fresh(), 'mailv': self.mail_v, 'news': news, 'sessions': ses, 'slots': slots, 'answer': ans, 'requests': req, 'pages': pages,
+        return {'v': self.version, 'now': now, 'fresh': self.mail_fresh(), 'mailv': self.mail_v, 'news': news, 'mem': self.mem, 'sessions': ses, 'slots': slots, 'answer': ans, 'requests': req, 'pages': pages,
                 'pc': {'mode': self.pc_mode, 'now': on, 'up': self.win.alive(), 'locked': self.win.locked, 'here': here, 'win': self.win.name} if self.paired else None,
                 'stats': self.win.stats if on == 'win' and self.win.alive() else self.stats, 'usage': self.usage or {}, 'unread': self.mail_unread(), 'away': round(now - self.here) if self.here else None, 'error': self.config_error, 'build': self.build}
 
@@ -1440,6 +1464,7 @@ def background():
         try:
             HUB.reload_config()
             HUB.prune()
+            HUB.read_mem()
             if HUB.watching() and n % 2 == 1:
                 HUB.poll_sessions()
                 HUB.place()

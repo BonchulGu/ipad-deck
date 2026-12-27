@@ -398,13 +398,17 @@ $('mail-alert').onclick = () => { askOpen = true; drawAsk(); };
 $('mail-pc').onclick = async () => { let r; try { r = await call('/api/mail', Object.assign({ open: true }, onPc())); } catch (e) { r = {}; } toast(r.ok ? (S.pc ? (S.pc.now === 'win' ? '윈도우' : '리눅스') + ' ' : '') + 'PC에서 열었어' : r.msg || 'PC에 안 닿았어'); };
 
 // 새 메일 알림. 한 번만 위에 잠깐 띄움
-let newsId = '', newsTimer = 0;
+let newsId = '', newsTimer = 0, memId = '';
 function drawNews() {
+  const w = S.mem;   // PC 메모리 경고. 심한 것은 누를 때까지 떠 있고, 풀리면 저절로 사라짐
+  if (!w && memId) { memId = ''; $('news').hidden = true; }
+  if (w && w.id !== memId) { memId = w.id; const b = $('news'); put(b.children[1], w.title); put(b.children[2], w.text); b.dataset.mem = '1'; b.hidden = false; clearTimeout(newsTimer); if (!w.hard) newsTimer = setTimeout(() => { b.hidden = true; }, 30000); return; }
+  if (w && !$('news').hidden && $('news').dataset.mem) return;
   const n = S.news; if (!n || n.id === newsId) return; newsId = n.id; if (!S.pages.some(p => p.mail)) return;
   let m; try { m = unseal(n); } catch (e) { return; }
-  const b = $('news'); put(b.children[1], m.from || '보낸 사람 없음'); put(b.children[2], (m.subject || '제목 없음') + (m.n > 1 ? ' 외 ' + (m.n - 1) + '통' : '')); b.hidden = false; clearTimeout(newsTimer); newsTimer = setTimeout(() => { b.hidden = true; }, 9000);
+  const b = $('news'); delete b.dataset.mem; put(b.children[1], m.from || '보낸 사람 없음'); put(b.children[2], (m.subject || '제목 없음') + (m.n > 1 ? ' 외 ' + (m.n - 1) + '통' : '')); b.hidden = false; clearTimeout(newsTimer); newsTimer = setTimeout(() => { b.hidden = true; }, 9000);
 }
-$('news').onclick = () => { $('news').hidden = true; const i = S.pages.findIndex(p => p.mail); if (i >= 0) goPage(i); };
+$('news').onclick = () => { $('news').hidden = true; if ($('news').dataset.mem) return; const i = S.pages.findIndex(p => p.mail); if (i >= 0) goPage(i); };
 
 /* ---- 화면 켜두기. 웹 페이지는 아이패드의 자동 잠금 설정을 못 바꿔서, 켜둘 동안만 소리 없는 영상을 틀어 잠기지 않게 함.
    http라 Wake Lock을 못 쓰고, 영상은 소리 트랙이 있고 loop가 아니어야 iPadOS가 화면을 안 끔 ---- */
