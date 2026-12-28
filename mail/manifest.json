@@ -1,8 +1,8 @@
 {
   "manifest_version": 2,
   "name": "버튼판 메일 목록",
-  "version": "1.0",
-  "description": "받은편지함의 보낸 사람, 제목, 시각만 이 PC의 버튼판에 보냄. 메일을 보내거나 지우거나 고치는 권한은 없음.",
+  "version": "1.1",
+  "description": "받은편지함과 나눠 둔 폴더의 보낸 사람, 제목, 시각만 이 PC의 버튼판에 보냄. 메일을 보내거나 지우거나 고치는 권한은 없음.",
   "browser_specific_settings": { "gecko": { "id": "mail@ipad-deck.local", "strict_min_version": "128.0" } },
   "permissions": ["accountsRead", "messagesRead", "http://127.0.0.1/*"],
   "background": { "scripts": ["key.js", "mail.js"] }
