@@ -483,6 +483,9 @@ def read_opened():
         return {}
 
 
+SORT_EVERY = 3600   # 세션 자리를 저절로 다시 세우는 간격(초). web/app.js의 값과 같게
+
+
 class Hub:
     """세션 상태, 허용 요청, 아이패드에 보낼 화면 상태."""
 
@@ -517,6 +520,7 @@ class Hub:
         self.poll_ok = None
         self.slots = []          # 세션 버튼 자리. 자리마다 세션 번호
         self.closed = {}         # 최근에 쓰고 닫은 세션
+        self.sorted = time.time()   # 자리를 마지막으로 최근 순서로 세운 때
         self.settle = 0.0        # 켠 뒤 자리를 처음 정한 때. 다른 컴퓨터까지 모여 한 번 다시 세우고 나면 None
         self.mem, self.mem_at = None, 0   # ipad-deck-mem이 남긴 메모리 경고
         self.used = {}
@@ -726,8 +730,8 @@ class Hub:
             if json.dumps(self.sessions, sort_keys=True, default=str) != before:
                 self.bump()
 
-    def place(self):
-        """최근에 쓴 세션을 버튼 자리에 놓음. 한 번 놓인 자리는 목록에서 빠질 때까지 안 바뀌어서 잘못 누를 일이 적음."""
+    def place(self, again=False):
+        """최근에 쓴 세션을 버튼 자리에 놓음. 한 번 놓인 자리는 목록에서 빠지거나 다시 세울 때(again)까지 안 바뀌어서 잘못 누를 일이 적음."""
         room = sum(p.get('sessions', 0) for p in (self.config or {}).get('pages', []))
         with self.cv:
             live = set(self.sessions)
@@ -760,7 +764,9 @@ class Hub:
             if self.settle is not None:   # 늦게 붙는 컴퓨터의 세션이 끝자리로 밀리지 않게, 다 모이거나 15초가 지나면 한 번만 순서대로 다시 세움
                 self.settle = self.settle or time.time()
                 if {str(m['name']).strip() for m in (self.config or {}).get('machines', [])} <= set(self.far) or time.time() - self.settle > 15:
-                    self.slots, self.settle = [], None
+                    self.slots, self.settle, self.sorted = [], None, time.time()
+            if again:
+                self.slots, self.sorted = [], time.time()
             slots = [k if k in top else None for k in self.slots[:room]]
             new = [k for k in top if k not in slots]
             for i in range(room):
@@ -768,7 +774,7 @@ class Hub:
                     slots.append(None)
                 if slots[i] is None and new:
                     slots[i] = new.pop(0)
-            if slots != self.slots or shut != self.closed:
+            if again or slots != self.slots or shut != self.closed:
                 self.slots, self.closed = slots, shut
                 self.bump()
 
@@ -1306,7 +1312,7 @@ class Hub:
             pages.append({'name': p.get('name', str(pi + 1)), 'buttons': bs, 'sessions': p.get('sessions', 0), 'first': first, 'calendar': bool(p.get('calendar')), 'mail': bool(p.get('mail')), 'icon': str(p.get('icon') or '')})
             first += p.get('sessions', 0)
         news = {k: v for k, v in self.news.items() if k != 'until'} if self.news and self.news['until'] > now else None
-        return {'v': self.version, 'now': now, 'fresh': self.mail_fresh(), 'mailv': self.mail_v, 'news': news, 'mem': self.mem, 'sessions': ses, 'slots': slots, 'answer': ans, 'requests': req, 'pages': pages,
+        return {'v': self.version, 'now': now, 'fresh': self.mail_fresh(), 'mailv': self.mail_v, 'news': news, 'mem': self.mem, 'sessions': ses, 'slots': slots, 'sorted': round(now - self.sorted), 'answer': ans, 'requests': req, 'pages': pages,
                 'pc': {'mode': self.pc_mode, 'now': on, 'up': self.win.alive(), 'locked': self.win.locked, 'here': here, 'win': self.win.name} if self.paired else None,
                 'stats': self.win.stats if on == 'win' and self.win.alive() else self.stats, 'usage': self.usage or {}, 'unread': self.mail_unread(), 'away': round(now - self.here) if self.here else None, 'error': self.config_error, 'build': self.build}
 
@@ -1633,6 +1639,10 @@ class Handler(BaseHTTPRequestHandler):
             ok, msg = HUB.jump(str(d.get('id') or '')[:80], on)
             log('세션 열기:', 'OK' if ok else '실패', msg)
             return self.send(200, {'ok': ok, 'msg': msg})
+        if self.path == '/api/sort':
+            if not d.get('auto') or time.time() - HUB.sorted >= SORT_EVERY:   # 아이패드가 두 대여도 자동은 한 번만
+                HUB.place(True)
+            return self.send(200, {'ok': True})
         if self.path == '/api/decide':
             ok = HUB.decide(str(d.get('id')), d.get('decision'))
             log('허용 요청:', d.get('decision'), '' if ok else '(이미 끝난 요청)')

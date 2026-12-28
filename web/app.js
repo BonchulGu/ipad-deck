@@ -177,6 +177,7 @@ function drawKeys(force) {
     if (q.mail && S.unread) { b.append(el('i', '', S.unread > 99 ? '99+' : String(S.unread))); b.classList.add('unread'); if (S.fresh) b.classList.add('fresh'); }
     t.append(b);
   });
+  if (home >= 0) { const b = tab('최근순', 'rotate-cw', false, () => { if (page !== home || memo || calTemp) goPage(home); sortNow(); }); b.className = 'sort'; b.setAttribute('aria-label', '세션을 최근에 쓴 순서로 다시 놓기'); t.append(b); }
   // 메모 탭은 일단 뺌. 되살리려면 여기에 tab('메모', 'pencil', memo, () => setMemo(true))를 붙임
   showWide(); showCal(); showMail();
 }
@@ -189,6 +190,15 @@ function wire(k, fn) {
   for (const e of ['pointerup', 'pointercancel', 'pointerleave']) k.addEventListener(e, () => k.classList.remove('down'));
   k.addEventListener('click', fn);
 }
+
+async function sortNow() {
+  try { await call('/api/sort', {}); toast('최근에 쓴 순서로 놓았어'); } catch (e) { toast('PC에 안 닿았어'); }
+}
+// 1시간마다 저절로 다시 놓음. 누르려는 순간에 자리가 바뀌지 않게, 화면을 30초 넘게 안 만졌을 때만
+setInterval(() => {
+  if (document.hidden || S.v < 0 || S.sorted == null || S.sorted + (Date.now() - got) / 1000 < 3600 || Date.now() - touched < 30000) return;
+  call('/api/sort', { auto: true }).catch(() => {});
+}, 10000);
 
 let jumping = false;
 async function jump(k, id) {
