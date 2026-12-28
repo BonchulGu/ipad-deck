@@ -199,7 +199,13 @@ def talk_of(sid, rc=False):
     """세션 번호로 대화 정보. 아직 아무 말도 안 했으면 None."""
     if not UUID.match(str(sid)):
         return None
+    found = []
     for p in glob.glob(os.path.join(claude_dir(), 'projects', '*', sid + '.jsonl')):
+        try:
+            found.append((os.stat(p).st_mtime, p))
+        except OSError:
+            pass
+    for _, p in sorted(found, reverse=True):   # 작업 폴더를 옮긴 세션은 옛 폴더에도 같은 번호의 기록이 남아서, 최근에 바뀐 것부터
         try:
             return read_talk(p, bool(rc))
         except OSError:
