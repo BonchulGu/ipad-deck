@@ -27,7 +27,7 @@
       // 앞 9칸은 최근에 쓴 Claude Code 세션
       "sessions": 9,
       "buttons": [
-        {"label": "Claude", "icon": "message-circle", "color": "claude", "run": ["{here}/local-bin/ipad-deck-duet"]},
+        {"label": "Claude", "icon": "message-circle", "color": "claude", "run": ["{here}/bin/ipad-deck-duet"]},
 
         {"label": "말하기", "icon": "mic", "color": "claude", "claude": "talk"},
         {"label": "1번", "color": "claude", "claude": "answer1"},

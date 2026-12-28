@@ -13,7 +13,7 @@ This product includes ipad-deck, created by Bonchul Ku (구본철).
 
 - web/icons.json: Lucide Icons, ISC License (일부는 Feather, MIT License).
   전문은 web/icons-LICENSE.txt
-- qrcodegen.py: QR Code generator library, Copyright (c) Project Nayuki,
+- src/qrcodegen.py: QR Code generator library, Copyright (c) Project Nayuki,
   MIT License. 전문은 파일 맨 위
 - web/logos/ 의 회사와 프로그램 로고 (bambu, devicemart, digikey, github,
   jlcpcb, kicad, mouser, navimro, notion, outlook, scholar, terminator,

@@ -329,7 +329,7 @@ python3 ~/ipad-deck/deck.py windows
 
 ```
 mkdir -p ~/.config/systemd/user
-cp ~/ipad-deck/ipad-deck.service ~/.config/systemd/user/
+cp ~/ipad-deck/systemd/ipad-deck.service ~/.config/systemd/user/
 systemctl --user enable --now ipad-deck
 ```
 

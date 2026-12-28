@@ -47,6 +47,18 @@ python3 deck.py                      # 켜기
 CLAUDE.md를 읽고, 내 PC에 맞게 버튼판을 설정해줘. 버튼은 내가 자주 쓰는 프로그램으로 바꾸고 싶어.
 ```
 
+## 폴더
+
+| 폴더 | 내용 |
+|---|---|
+| `deck.py` | 켜는 파일 |
+| [src/](src) | 서버 코드 (Python) |
+| [web/](web) | 아이패드 화면 |
+| [plugin/](plugin) | Claude Code 플러그인 |
+| [windows/](windows), [mail/](mail) | 윈도우 PC 연결, 썬더버드 부가기능 |
+| [bin/](bin), [systemd/](systemd) | 보조 스크립트, 자동 실행 |
+| [docs/](docs), [stand/](stand) | 자세한 설명서와 그림, 거치대 파일 |
+
 ## 라이선스
 
 [Apache License 2.0](LICENSE). 고쳐 쓰고 다시 배포해도 돼. 대신 [NOTICE](NOTICE)의 이름을 함께 남겨줘.

@@ -758,7 +758,7 @@ def go_closed(s, mode, links):
             note = 'PC에 클로드 앱이 없어서 '
     if not shutil.which('x-terminal-emulator') or not UUID.match(s['id']):
         return False, note + '못 열었어'
-    here = os.path.dirname(os.path.abspath(__file__))
+    here = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
     try:
         p = subprocess.Popen(['x-terminal-emulator', '-e', os.path.join(here, 'bin', 'claude-open.sh'), s['id'], s.get('cwd') or HOME],
                              stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,

@@ -1,9 +1,9 @@
 #!/bin/bash
-# 지금 상태를 깃허브에 올림: ./publish.sh v8 "바뀐 것 한 줄"   (설정만 바꿨으면 버전 대신 -)
+# 지금 상태를 깃허브에 올림: bin/publish.sh v8 "바뀐 것 한 줄"   (설정만 바꿨으면 버전 대신 -)
 set -euo pipefail
-[ $# -eq 2 ] || { echo '사용법: ./publish.sh v8 "바뀐 것 한 줄"' >&2; exit 2; }
-cd "$(dirname "$(readlink -f "$0")")"
-mkdir -p local-bin && cp -p ~/.local/bin/ipad-deck-* local-bin/
+[ $# -eq 2 ] || { echo '사용법: bin/publish.sh v8 "바뀐 것 한 줄"' >&2; exit 2; }
+cd "$(dirname "$(readlink -f "$0")")/.."
+cp -p ~/.local/bin/ipad-deck-* bin/
 git add -A
 # 올릴 파일에 실제 키나 캘린더 주소가 들어 있으면 멈춤 (값은 안 보여줌)
 python3 - <<'P'
