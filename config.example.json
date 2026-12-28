@@ -1,0 +1,80 @@
+// 버튼판 설정 예시. config.json으로 복사해서 고쳐: cp config.example.json config.json
+// 저장하면 바로 반영돼 (port만 서버를 다시 켜야 함). 줄 맨 앞의 // 는 메모야.
+// 고친 뒤 python3 deck.py check 로 확인해.
+//
+// 버튼 하나에 동작은 하나만 적어.
+//   "url"    PC 브라우저에서 열기                 "url": "https://..."
+//   "view"   아이패드 화면 안에서 열기            "view": "http://{host}:8080"   ({host}는 이 PC 주소)
+//   "focus"  그 창이 있으면 앞으로, 없으면 열기   "focus": ["창 제목 일부", "https://..."]
+//   "keys"   PC에 단축키 보내기                   "keys": "ctrl+Tab"
+//   "run"    PC에서 프로그램 실행                 "run": ["code"]   ({here}는 이 폴더)
+// 옵션: "icon" 아이콘 이름 (web/icons.json) 또는 "logo:이름" (web/logos/이름.png)
+//       "color" claude|web|lab|pc|sound, "confirm": true 는 두 번 눌러야 실행, "win" 윈도우에서 할 일
+{
+  "port": 8790,
+  // 접속을 받을 네트워크. 네 공유기 대역으로 바꿔. 아이패드 하나만 받으려면 "192.168.0.57/32"처럼 적어.
+  "allow": ["192.168.0.0/24"],
+  // Claude 허용 요청을 아이패드에서 기다리는 시간(초). 0이면 끔.
+  "approve_wait": 120,
+  "memo_dir": "~/ipad-memo",
+  "pc_name": "LINUX",
+  // 다른 컴퓨터의 세션. 직접 적지 말고 python3 deck.py machine 이름 ssh이름 으로 넣어.
+  "machines": [],
+  "linked": [],
+  "pages": [
+    {
+      "name": "메인",
+      // 앞 9칸은 최근에 쓴 Claude Code 세션
+      "sessions": 9,
+      "buttons": [
+        {"label": "Claude", "icon": "message-circle", "color": "claude", "run": ["{here}/local-bin/ipad-deck-duet"]},
+
+        {"label": "말하기", "icon": "mic", "color": "claude", "claude": "talk"},
+        {"label": "1번", "color": "claude", "claude": "answer1"},
+        {"label": "2번", "color": "claude", "claude": "answer2"},
+        {"label": "3번", "color": "claude", "claude": "answer3"},
+        {"label": "4번", "color": "claude", "claude": "answer4"},
+
+        {"label": "소리 작게", "icon": "volume-1", "color": "sound", "run": ["pactl", "set-sink-volume", "@DEFAULT_SINK@", "-5%"]},
+        {"label": "소리 크게", "icon": "volume-2", "color": "sound", "run": ["pactl", "set-sink-volume", "@DEFAULT_SINK@", "+5%"]},
+        {"label": "이전 곡", "icon": "skip-back", "color": "sound", "keys": "XF86AudioPrev"},
+        {"label": "재생, 멈춤", "icon": "play", "color": "sound", "keys": "XF86AudioPlay"},
+        {"label": "다음 곡", "icon": "skip-forward", "color": "sound", "keys": "XF86AudioNext"}
+      ]
+    },
+    {
+      "name": "웹, 작업",
+      "icon": "layout-grid",
+      "buttons": [
+        {"label": "Outlook", "icon": "logo:outlook", "color": "web", "focus": ["Outlook", "https://outlook.office.com/mail/"]},
+        {"label": "NAS", "icon": "logo:nas", "color": "lab", "url": "http://192.168.0.10:5000"},
+        {"label": "Notion", "icon": "logo:notion", "color": "lab", "url": "https://www.notion.so"},
+        {"label": "GitHub", "icon": "logo:github", "color": "lab", "url": "https://github.com"},
+        {"label": "3D Printer", "icon": "logo:printer", "color": "lab", "view": "http://{host}:8080/"},
+
+        {"label": "디바이스마트", "icon": "logo:devicemart", "color": "lab", "url": "https://www.devicemart.co.kr"},
+        {"label": "나비엠알오", "icon": "logo:navimro", "color": "lab", "url": "https://www.navimro.com"},
+        {"label": "DigiKey", "icon": "logo:digikey", "color": "lab", "url": "https://www.digikey.kr"},
+        {"label": "Mouser", "icon": "logo:mouser", "color": "lab", "url": "https://www.mouser.kr"},
+        {"label": "JLCPCB", "icon": "logo:jlcpcb", "color": "lab", "url": "https://jlcpcb.com"},
+
+        // systemd-run은 버튼판을 다시 켜도 연 프로그램이 안 꺼지게 하려고 붙임
+        {"label": "VS Code", "icon": "logo:vscode", "color": "pc", "run": ["systemd-run", "--user", "--scope", "--collect", "-q", "code"], "win": {"app": "Visual Studio Code"}},
+        {"label": "KiCad", "icon": "logo:kicad", "color": "pc", "run": ["systemd-run", "--user", "--scope", "--collect", "-q", "kicad"], "win": {"app": "KiCad"}},
+        {"label": "Bambu Studio", "icon": "logo:bambu", "color": "pc", "run": ["systemd-run", "--user", "--scope", "--collect", "-q", "bambu-studio"], "win": {"app": "Bambu Studio"}},
+        {"label": "Terminator", "icon": "logo:terminator", "color": "pc", "run": ["systemd-run", "--user", "--scope", "--collect", "-q", "terminator"], "win": {"app": "@terminal"}},
+        {"label": "바탕화면", "icon": "minimize-2", "color": "web", "keys": "super+d"},
+
+        {"label": "전체 캡처", "icon": "monitor", "color": "pc", "keys": "shift+Print", "win": {"keys": "win+print"}},
+        {"label": "일부 캡처", "icon": "camera", "color": "pc", "keys": "Print", "win": {"keys": "win+shift+s"}},
+        {"label": "복사", "icon": "copy", "color": "pc", "keys": "ctrl+c"},
+        {"label": "붙여넣기", "icon": "clipboard-paste", "color": "pc", "keys": "ctrl+v"},
+        {"label": "되돌리기", "icon": "undo", "color": "pc", "keys": "ctrl+z"}
+      ]
+    },
+    // 켜려면 python3 deck.py calendar 로 iCal 주소를 넣어
+    {"name": "캘린더", "calendar": true, "buttons": []},
+    // 켜려면 python3 deck.py newmail 로 썬더버드 부가기능을 만들어
+    {"name": "메일", "mail": true, "buttons": []}
+  ]
+}

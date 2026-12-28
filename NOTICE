@@ -1,0 +1,23 @@
+ipad-deck
+Copyright 2026 구본철 (Bonchul Ku)
+https://github.com/BonchulGu/ipad-deck
+
+이 소프트웨어는 구본철(Bonchul Ku)이 만든 ipad-deck을 담고 있습니다.
+This product includes ipad-deck, created by Bonchul Ku (구본철).
+
+이 프로젝트를 고치거나 일부를 써서 배포할 때는 Apache License 2.0 제4조에 따라
+이 NOTICE의 저작자 표시를 함께 넣어야 합니다.
+
+----------------------------------------------------------------------
+다른 사람이 만든 것 (위 저작권과 Apache License 2.0의 대상이 아님)
+
+- web/icons.json: Lucide Icons, ISC License (일부는 Feather, MIT License).
+  전문은 web/icons-LICENSE.txt
+- qrcodegen.py: QR Code generator library, Copyright (c) Project Nayuki,
+  MIT License. 전문은 파일 맨 위
+- web/logos/ 의 회사와 프로그램 로고 (bambu, devicemart, digikey, github,
+  jlcpcb, kicad, mouser, navimro, notion, outlook, scholar, terminator,
+  vscode): 각 소유자의 상표와 저작물. 어느 프로그램을 여는 버튼인지
+  알아보게 하려고만 썼고, 이 프로젝트와 제휴나 보증 관계는 없습니다.
+  다시 배포할 때는 각 소유자의 조건을 확인하세요.
+  (nas.png와 printer.png는 이 프로젝트에서 만든 그림)
