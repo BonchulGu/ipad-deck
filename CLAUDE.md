@@ -33,7 +33,7 @@
 
 ## 설정 순서
 
-1. `cp config.example.json config.json`. 저장소에 딸린 `config.json`은 원작자의 설정이라 그대로 쓰지 말 것.
+1. `cp config.example.json config.json`. `config.json`은 개인 설정이라 git에 안 올라감. 커밋하지 말 것.
 2. `ip -4 addr`로 PC 대역을 보고 `allow`를 맞춤.
 3. 쓰는 사람에게 자주 쓰는 프로그램과 사이트를 물어 `pages`의 버튼을 바꿈. 한 쪽에 세션 자리까지 20칸.
 4. `python3 deck.py check`로 확인.

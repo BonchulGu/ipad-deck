@@ -5,4 +5,6 @@ calendar.url
 link.json
 # 자동 백업과 임시 파일
 config.json.*
+# 내 진짜 설정(주소, 세션 링크)은 안 올림. 남에게 줄 것은 config.example.json
+config.json
 __pycache__/
