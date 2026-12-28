@@ -934,12 +934,12 @@ class Hub:
                 self.bump()
 
     def take_mail(self, d):
-        """썬더버드 부가기능이 보낸 목록. 받아 두는 것은 보낸 사람, 제목, 시각, 읽었는지, 별표뿐."""
+        """썬더버드 부가기능이 보낸 목록. 받아 두는 것은 보낸 사람, 제목, 시각, 읽었는지, 별표, 폴더 이름뿐."""
         rows = []
         for r in d.get('rows') if isinstance(d.get('rows'), list) else []:
             if isinstance(r, dict) and isinstance(r.get('at'), (int, float)) and len(rows) < 150:
                 rows.append({'id': str(r.get('id'))[:40], 'from': visible(str(r.get('from') or ''))[:80], 'subject': visible(str(r.get('subject') or ''))[:200],
-                             'at': int(r['at']), 'unread': bool(r.get('unread')), 'star': bool(r.get('star'))})
+                             'at': int(r['at']), 'unread': bool(r.get('unread')), 'star': bool(r.get('star')), 'box': visible(str(r.get('box') or ''))[:60]})
         rows.sort(key=lambda r: -r['at'])
         with self.cv:
             old, now = (self.mail_unread(), self.mail.get('rows'), self.mail.get('error')), time.time()

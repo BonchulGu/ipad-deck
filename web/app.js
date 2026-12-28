@@ -390,7 +390,7 @@ function drawMail() {
   $('mail-note').textContent = !m || !m.rows ? '' : m.error || (late ? '썬더버드가 꺼진 것 같아. 마지막으로 받은 목록이야' : '보낸 사람과 제목만 보여줘'); $('mail-note').className = m && (m.error || late) ? 'bad' : '';
   const same = JSON.stringify([mailNew, rows, !!m, m && m.set, m && !m.rows && m.error, YMD(new Date())]); if (same === mailDrawn) return; mailDrawn = same; g.textContent = '';
   if (!m || !m.rows) { g.append(el('li', 'none', !m ? '읽는 중이야.' : m.error ? m.error : m.set ? '썬더버드가 켜지면 목록이 나와.' : 'PC에서 한 번 준비해줘. PC 터미널에서 python3 ~/ipad-deck/deck.py newmail 을 실행하면 돼.')); return; }
-  for (const r of rows) { const li = el('li', (r.unread ? 'new' : '') + (r.star ? ' star' : '')); li.append(el('i'), el('b', '', r.from || '보낸 사람 없음'), el('span', '', r.subject || '제목 없음'), el('time', '', mailWhen(r.at))); g.append(li); }
+  for (const r of rows) { const li = el('li', (r.unread ? 'new' : '') + (r.star ? ' star' : '')); li.append(el('i'), el('b', '', r.from || '보낸 사람 없음'), el('span', '', r.subject || '제목 없음'), el('em', '', r.box || ''), el('time', '', mailWhen(r.at))); g.append(li); }
   if (!rows.length) g.append(el('li', 'none', mailNew ? '안 읽은 메일이 없어.' : '최근 2주 메일이 없어.'));
 }
 $('mail-new').onclick = () => { mailNew = true; store.set('mail-all', '0'); drawMail(); }; $('mail-all').onclick = () => { mailNew = false; store.set('mail-all', '1'); drawMail(); };

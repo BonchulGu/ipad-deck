@@ -1,5 +1,5 @@
 /* 받은편지함과 나눠 둔 폴더를 읽기만 해서 이 PC(127.0.0.1)의 버튼판 서버에 목록을 보냄.
-   보내는 것: 보낸 사람 이름, 제목, 시각, 읽었는지, 별표. 본문, 주소, 첨부는 안 읽고 안 보냄.
+   보내는 것: 보낸 사람 이름, 제목, 시각, 읽었는지, 별표, 폴더 이름. 본문, 주소, 첨부는 안 읽고 안 보냄.
    key.js는 deck.py newmail이 만들고, 그 키로는 메일 목록 넣기만 됨. */
 'use strict';
 const DAY = 86400000, MOST = 60;
@@ -29,19 +29,21 @@ async function boxes() {
 }
 
 async function look() {
-  const ids = (await boxes()).map(f => f.id), near = [], left = [];
+  const list = await boxes(), near = [], left = [];
   let unread = 0, bad = null, ok = 0;
-  for (const id of ids) {
+  for (const { id, name, specialUse } of list) {
+    const box = (specialUse || []).includes('inbox') ? '받은 편지함' : name;
     try {   // 한 번도 안 열린 폴더는 못 읽을 때가 있음. 그 폴더만 건너뜀
       const a = await find(id, 14, {}), b = await find(id, 60, { unread: true });
       unread += (await messenger.folders.getFolderInfo(id)).unreadMessageCount || 0;
+      for (const m of [...a, ...b]) m.box = box;
       near.push(...a); left.push(...b); ok++;
     } catch (e) { bad = e; }
   }
   if (bad && !ok) throw bad;
   const all = new Map();
   for (const m of [...newest(near), ...newest(left)]) all.set(m.id, m);
-  return { unread, boxes: ok, rows: [...all.values()].map(m => ({ id: String(m.id), from: who(m.author), subject: m.subject || '', at: Math.floor(m.date.getTime() / 1000), unread: !m.read, star: !!m.flagged })) };
+  return { unread, boxes: ok, rows: [...all.values()].map(m => ({ id: String(m.id), from: who(m.author), subject: m.subject || '', at: Math.floor(m.date.getTime() / 1000), unread: !m.read, star: !!m.flagged, box: m.box })) };
 }
 
 async function send() {
