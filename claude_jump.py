@@ -423,8 +423,66 @@ def looking_at(sessions):
     return hits[0] if len(set(hits)) == 1 else None
 
 
+class SyncCounter(ctypes.Structure):
+    _fields_ = [('name', ctypes.c_char_p), ('id', ctypes.c_ulong), ('hi', ctypes.c_int), ('lo', ctypes.c_uint)]
+
+
+class SyncValue(ctypes.Structure):
+    _fields_ = [('hi', ctypes.c_int), ('lo', ctypes.c_uint)]
+
+
+SYNC = None     # 장치마다 물어보는 연결. 못 쓰면 False
+LAST_DEVICE = None   # 마지막으로 만진 입력 장치 번호
+
+
+def device_idle():
+    """입력 장치마다 마지막으로 쓴 지 몇 초인지 {장치 번호: 초}. 무슨 키인지는 안 봄. 알 수 없으면 None."""
+    global SYNC
+    try:
+        with XLOCK:
+            if SYNC is None:
+                x, e = ctypes.CDLL('libX11.so.6'), ctypes.CDLL('libXext.so.6')
+                x.XOpenDisplay.restype = ctypes.c_void_p
+                e.XSyncInitialize.argtypes = [ctypes.c_void_p] * 3
+                e.XSyncListSystemCounters.argtypes, e.XSyncListSystemCounters.restype = [ctypes.c_void_p] * 2, ctypes.POINTER(SyncCounter)
+                e.XSyncFreeSystemCounterList.argtypes = [ctypes.POINTER(SyncCounter)]
+                e.XSyncQueryCounter.argtypes = [ctypes.c_void_p, ctypes.c_ulong, ctypes.POINTER(SyncValue)]
+                d, a, b = x.XOpenDisplay(None), ctypes.c_int(), ctypes.c_int()
+                SYNC = (e, d) if d and e.XSyncInitialize(d, ctypes.byref(a), ctypes.byref(b)) else False
+            if not SYNC:
+                return None
+            e, d = SYNC
+            n, v, out = ctypes.c_int(), SyncValue(), {}
+            rows = e.XSyncListSystemCounters(d, ctypes.byref(n))
+            for i in range(n.value):
+                m = re.match(rb'DEVICEIDLETIME (\d+)$', rows[i].name)
+                if m and int(m[1]) > 5 and e.XSyncQueryCounter(d, rows[i].id, ctypes.byref(v)):   # 2~5는 가상 장치. 원격 접속과 버튼판이 대신 누른 키가 여기로 들어옴
+                    out[int(m[1])] = ((v.hi << 32) + v.lo) / 1000
+            if rows:
+                e.XSyncFreeSystemCounterList(rows)
+            return out or None
+    except (OSError, AttributeError, ctypes.ArgumentError):
+        SYNC = False
+        return None
+
+
+def by_hand(rows):
+    """사람이 마지막으로 만진 (장치 번호, 몇 초 전). 전원 버튼까지 절반 넘는 장치가 한꺼번에 초기화된 것은 프로그램이 한 일이라 뺌."""
+    mid = sorted(rows.values())[len(rows) // 2]
+    real = [(s, k) for k, s in rows.items() if sum(abs(s - o) < 0.3 for o in rows.values()) * 2 <= len(rows) or abs(s - mid) >= 0.3]
+    return min(real)[::-1] if real else None
+
+
 def touched():
-    """사람이 이 PC를 마지막으로 만진 때. 버튼판이 대신 누른 키뿐이면 None."""
+    """사람이 이 PC를 마지막으로 만진 때. 버튼판이 대신 누른 키나 원격 접속뿐이면 None."""
+    global LAST_DEVICE
+    rows = device_idle()
+    if rows:
+        got = by_hand(rows)
+        if not got:
+            return None
+        LAST_DEVICE = got[0]
+        return time.time() - got[1]
     i = idle_seconds()
     at = time.time() - i if i is not None else None
     return None if at is None or OURS[0] - 0.3 <= at <= OURS[1] + 0.4 else at

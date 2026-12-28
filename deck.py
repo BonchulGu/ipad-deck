@@ -543,7 +543,7 @@ class Hub:
     def who(self, mine=None):
         """자동일 때는 마지막으로 사람이 만진 PC로. 1초 안쪽 차이는 무시해서 왔다 갔다 하지 않음."""
         with self.cv:
-            up = self.win.alive()
+            up, was = self.win.alive(), self.pc_auto
             if mine:
                 self.touched = max(self.touched, mine)
             if not up:
@@ -556,6 +556,10 @@ class Hub:
             if now != self.pc_was:
                 self.pc_was = now
                 self.bump()
+            to = self.pc_auto
+        if was != to:   # 엉뚱하게 넘어갈 때 까닭을 찾을 수 있게
+            why = '윈도우를 만짐' if to == 'win' else '윈도우가 끊김' if not up else '입력 장치: %s' % (claude_jump.text(['xinput', 'list', '--name-only', str(claude_jump.LAST_DEVICE)]) or claude_jump.LAST_DEVICE)
+            log('자동 전환: %s (%s)' % ('윈도우' if to == 'win' else '리눅스', why))
 
     def reload_config(self, force=False):
         try:
