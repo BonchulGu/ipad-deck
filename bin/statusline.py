@@ -14,7 +14,7 @@ STATE_DIR = os.environ.get('IPAD_DECK_STATE') or os.path.expanduser('~/.config/i
 data = sys.stdin.buffer.read()
 try:
     lim = json.loads(data).get('rate_limits') or {}
-    keep = {k: {n: lim[k].get(n) for n in ('used_percentage', 'resets_at')} for k in ('five_hour', 'seven_day') if isinstance(lim.get(k), dict)}
+    keep = {k: {n: lim[k].get(n) for n in ('used_percentage', 'resets_at')} for k in ('seven_day',) if isinstance(lim.get(k), dict)}
     if keep and os.path.isdir(STATE_DIR):
         path = os.path.join(STATE_DIR, 'usage.json')
         tmp = '%s.%d' % (path, os.getpid())

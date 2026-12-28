@@ -220,9 +220,9 @@ ssh가 안 되는 컴퓨터는 링크로 넣어. 앱으로 열리지만 상태�
 
 ### 사용량
 
-윗줄 CPU 옆에 5시간, 이번 주 전체, 모델별 한도와 초기화 시각이 나와. oh-my-claudecode 상태줄(HUD)이 저장해 둔 값을 읽기만 해서 Claude Code 설정은 안 바꿔도 돼. 상태줄이 화면에 떠 있을 때만 새로 고쳐지니까, 15분 넘은 값이면 몇 분 전 값인지 같이 나와.
+윗줄 CPU 옆에 이번 주 전체, 모델별 한도와 초기화 시각이 나와. oh-my-claudecode 상태줄(HUD)이 저장해 둔 값을 읽기만 해서 Claude Code 설정은 안 바꿔도 돼. 상태줄이 화면에 떠 있을 때만 새로 고쳐지니까, 15분 넘은 값이면 몇 분 전 값인지 같이 나와.
 
-`python3 ~/ipad-deck/deck.py usage`를 돌리면 무엇을 읽었는지 나와. 저장해 둔 값이 없다고 나올 때만 `~/.claude/settings.json`을 백업하고 상태줄 명령을 한 번 감싸. 원래 상태줄은 그대로 나와. 이 방법은 5시간과 이번 주 전체만 알 수 있어.
+`python3 ~/ipad-deck/deck.py usage`를 돌리면 무엇을 읽었는지 나와. 저장해 둔 값이 없다고 나올 때만 `~/.claude/settings.json`을 백업하고 상태줄 명령을 한 번 감싸. 원래 상태줄은 그대로 나와. 이 방법은 이번 주 전체만 알 수 있어.
 
 ```
 "statusLine": {"type": "command", "command": "python3 ~/ipad-deck/bin/statusline.py '원래 쓰던 명령'"}

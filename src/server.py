@@ -1345,7 +1345,7 @@ def epoch(v):
     return claude_jump.stamp(v) if isinstance(v, str) and v else 0
 
 
-USAGE_NAME = {'fiveHour': '5시간', 'weekly': '이번 주 전체', 'opusWeekly': '이번 주 Opus', 'sonnetWeekly': '이번 주 Sonnet',
+USAGE_NAME = {'weekly': '이번 주 전체', 'opusWeekly': '이번 주 Opus', 'sonnetWeekly': '이번 주 Sonnet',
               'monthly': '이번 달', 'extraUsage': '추가 사용'}
 
 
@@ -1383,7 +1383,7 @@ def own_usage():
         with open(path) as f:
             d = json.load(f)
         rows = [{'name': n, 'used': round(d[k]['used_percentage']), 'reset': round(d[k]['resets_at'])}
-                for k, n in (('five_hour', '5시간'), ('seven_day', '이번 주 전체')) if isinstance(d.get(k), dict)
+                for k, n in (('seven_day', '이번 주 전체'),) if isinstance(d.get(k), dict)
                 and number(d[k].get('used_percentage')) and number(d[k].get('resets_at'), time.time(), 1e12)]
         return (rows, round(os.path.getmtime(path))) if rows else None
     except (OSError, ValueError, AttributeError, TypeError):
