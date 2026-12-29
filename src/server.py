@@ -829,6 +829,19 @@ class Hub:
                 found[f[5:]] = w.touched
         self.note_opened(found)
 
+    def look_asked(self):
+        """질문이 여러 개일 때, 그 터미널을 PC에서 직접 만졌으면 몇 번째 질문인지 모르는 걸로 침."""
+        with self.cv:
+            asked = [dict(s) for s in self.mine().values() if s['state'] == 'ask' and not s['host'] and s['choices'] and len(s['choices']['n']) > 1 and not s['choices']['lost']]
+        if not asked:
+            return
+        front, at = claude_jump.looking_at(asked), claude_jump.touched()
+        for s in asked:
+            if s['id'] == front and at and at > s['since']:
+                with self.cv:
+                    s['choices']['lost'] = True
+                    self.bump()
+
     def look(self):
         """끝난 세션을 PC에서 봤는지. 그 세션 창이 맨 앞에 있고, 끝난 뒤에 키보드나 마우스를 만졌을 때만 본 걸로 침."""
         with self.cv:
@@ -1074,17 +1087,23 @@ class Hub:
                 s = dict(self.sessions[sid]) if sid else None
             if not s:
                 return False, why
+            q = s['choices']
+            seen = q and q['at']
             with self.jump_lock:
+                self.look_asked()
+                if q and (q['at'] != seen or time.time() - q['moved'] < 0.8):   # 두 번 눌려서 다음 질문까지 답하는 걸 막음
+                    return False, '다음 질문으로 넘어갔어. 보기를 보고 눌러줘'
+                last = claude_jump.step(q)[3] if q else True
                 ok, msg = claude_jump.answer(s, int(what[-1]))
-            if ok:
-                with self.cv:
-                    q = self.sessions[sid]['choices'] if sid in self.sessions else None
-                    if q and q.get('more'):
-                        q['more'] -= 1   # 이어지는 질문이 남아 있음
-                    elif sid in self.sessions and self.sessions[sid]['state'] == 'ask':
-                        self.set_state(self.sessions[sid], 'working', '%s번으로 답함' % what[-1])
-                        self.sessions[sid]['at'] = time.time()
-                    self.bump()
+                if q and ok and last is False:
+                    q['at'], q['moved'] = q['at'] + 1, time.time()
+                elif q and not ok and last and len(q['n']) > 1 and msg.startswith('번호가 안'):
+                    q['lost'] = True   # 제출했는데 안 끝남. 어느 질문인지 모름
+            with self.cv:
+                if ok and last and sid in self.sessions and self.sessions[sid]['state'] == 'ask':
+                    self.set_state(self.sessions[sid], 'working', '%s번으로 답함' % what[-1])
+                    self.sessions[sid]['at'] = time.time()
+                self.bump()
             return ok, s['name'] + '에 %s번으로 답했어' % what[-1] if ok else msg
         if what == 'talk':
             r = self.talk(on)
@@ -1142,7 +1161,7 @@ class Hub:
                 if tool in ('AskUserQuestion', 'ExitPlanMode'):
                     self.set_state(s, 'ask', '터미널에서 답해줘')
                     s['choices'] = self.choices(tool, d.get('_ask'))
-                    if s['choices'] and not s['choices']['multi']:
+                    if s['choices'] and not s['choices']['multi'][0]:
                         s['detail'] = '번호로 답할 수 있어'
                 else:
                     ti = d.get('tool_input') if isinstance(d.get('tool_input'), dict) else {}
@@ -1174,11 +1193,14 @@ class Hub:
     def choices(tool, q):
         """질문의 보기. 번호 버튼에 보여주고, 없는 번호를 막는 데 씀."""
         if tool == 'ExitPlanMode':
-            return {'n': 3, 'multi': False, 'labels': []}
+            return {'n': [3], 'multi': [False], 'labels': [[]], 'at': 0, 'moved': 0, 'lost': False}
         try:
             ns = [int(x) for x in q['n']]
-            labels = [visible(str(x))[:40] for x in q['labels']][:4] if len(ns) == 1 else []
-            return {'n': min(ns), 'multi': bool(q['multi']), 'labels': labels, 'more': len(ns) - 1}
+            multi, labels = q['multi'], q['labels']
+            if not isinstance(multi, list):   # 플러그인 0.2.0은 첫 질문의 보기만 보냄
+                multi, labels = [bool(multi)] * len(ns), [labels] + [[]] * (len(ns) - 1)
+            labels = [[visible(str(x))[:40] for x in row][:4] for row in labels]
+            return {'n': ns, 'multi': multi, 'labels': labels, 'at': 0, 'moved': 0, 'lost': False} if ns and len(ns) == len(multi) == len(labels) else None
         except (TypeError, KeyError, ValueError):
             return None
 
@@ -1280,8 +1302,10 @@ class Hub:
         aim = self.target()[0]
         ans = None
         if aim:
-            q = self.sessions[aim]['choices'] or {}
-            ans = {'name': self.sessions[aim]['name'], 'n': q.get('n', 4), 'labels': q.get('labels', [])}
+            q = self.sessions[aim]['choices']
+            n, labels, multi, _ = claude_jump.step(q) if q else (4, [], False, True)
+            many = q and len(q['n']) > 1 and not q['lost']
+            ans = {'name': self.sessions[aim]['name'], 'n': n, 'labels': labels, 'step': '' if not many else '%d/%d' % (q['at'] + 1, len(q['n'])) if q['at'] < len(q['n']) else '끝'}
         names = {s['id']: s['name'] for s in self.sessions.values()}
         req = [dict({k: r[k] for k in ('id', 'tool', 'note', 'body', 'extra', 'cut', 'cwd', 'agent')},
                     session=names.get(r['sid'], ''), left=max(0, round(r['until'] - now)))
@@ -1475,6 +1499,8 @@ def background():
             HUB.reload_config()
             HUB.prune()
             HUB.read_mem()
+            if HUB.watching():
+                HUB.look_asked()
             if HUB.watching() and n % 2 == 1:
                 HUB.poll_sessions()
                 HUB.place()

@@ -47,8 +47,8 @@ def main():
     if name == 'PreToolUse' and d.get('tool_name') == 'AskUserQuestion':   # 보기 개수와 이름. 없는 번호를 안 누르게
         qs = [q for q in (d.get('tool_input') or {}).get('questions') or [] if isinstance(q, dict)]
         if qs:
-            out['_ask'] = {'n': [len(q.get('options') or []) for q in qs], 'multi': any(q.get('multiSelect') for q in qs),
-                           'labels': [str(o.get('label') if isinstance(o, dict) else o)[:40] for o in qs[0].get('options') or []]}
+            out['_ask'] = {'n': [len(q.get('options') or []) for q in qs], 'multi': [bool(q.get('multiSelect')) for q in qs],
+                           'labels': [[str(o.get('label') if isinstance(o, dict) else o)[:40] for o in q.get('options') or []] for q in qs]}
     out['_at'] = AT
     out['_pid'] = claude_pid()
     out['_remote'] = os.environ.get('CLAUDE_CODE_BRIDGE_SESSION_ID', '')  # 리모트가 켜져 있을 때만 있음

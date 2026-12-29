@@ -844,6 +844,16 @@ def waiting_now(s):
     return None
 
 
+def step(q):
+    """질문 묶음에서 지금 떠 있는 것: (보기 개수, 보기 이름들, 여러 개 고르기인지, 이번이 마지막인지). 어디인지 모르면 마지막 여부가 None."""
+    k = len(q['n'])
+    if q['lost']:
+        return min(q['n']), [], any(q['multi']), None
+    if q['at'] >= k:   # 질문이 둘 이상이면 끝에 확인 화면이 하나 더 나옴
+        return 2, ['제출', '취소'], False, True
+    return q['n'][q['at']], q['labels'][q['at']], q['multi'][q['at']], k == 1
+
+
 def answer(s, n):
     """기다리는 세션에 번호 하나로 대답. (성공, 보여줄 말)"""
     # 질문이 막 뜬 순간의 키는 Claude Code가 안 받아서 잠깐 기다림
@@ -861,10 +871,11 @@ def answer(s, n):
         # 없는 번호를 누르면 글자로 들어가 버려서, 몇 번까지 있는지 알 때만 보냄
         if not q:
             return False, '몇 번까지 있는지 몰라서 안 눌렀어. 터미널에서 골라줘'
-    if kind == 'input' and q and (q.get('multi') or n > q['n']):
-        return False, '여러 개 고르는 질문은 터미널에서 골라줘' if q.get('multi') else '%d번은 없어' % n
+    top, _, multi, last = step(q) if q else (4, [], False, True)
+    if kind == 'input' and q and (multi or n > top):
+        return False, '여러 개 고르는 질문은 터미널에서 골라줘' if multi else '%d번은 없어' % n
     done, msg = send_key(s, str(n), True)
-    if done and not (q and q.get('more')):   # 들어갔으면 기다림이 풀림. 안 풀리면 안 됐다고 말함
+    if done and last:   # 들어갔으면 기다림이 풀림. 안 풀리면 안 됐다고 말함
         end = time.time() + 2
         while waiting_now(s):
             if time.time() > end:

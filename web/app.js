@@ -165,6 +165,7 @@ function drawKeys(force) {
     if (b.answer) {   // 번호 버튼은 누구한테 가는지, 무슨 보기인지 같이 보여줌
       const a = S.answer, can = a && b.answer <= a.n; k.classList.add('num'); if (!can) k.classList.add('rest');
       k.append(el('strong', '', String(b.answer)), el('small', '', !can ? '' : a.labels[b.answer - 1] || a.name));
+      if (can && a.step) k.append(el('small', 'step', (a.labels[b.answer - 1] ? a.name + ' ' : '') + a.step));   // 질문이 여러 개면 누구의 몇 번째 질문인지
     } else k.append(icon(b.icon), el('span', '', b.live || b.label));
     if (b.live) k.classList.add('live');
     if (b.missing || b.no) k.append(el('small', '', b.no || b.missing + ' 없음'));
